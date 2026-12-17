@@ -264,15 +264,15 @@ Assisted-by: Claude:claude-opus-5-6
  #endif
 --- a/drivers/net/ethernet/qualcomm/ppe/ppe_vp.c
 +++ b/drivers/net/ethernet/qualcomm/ppe/ppe_vp.c
-@@ -48,6 +48,7 @@
- #include "edma_tx.h"
+@@ -51,6 +51,7 @@
  #include "ppe.h"
  #include "ppe_config.h"
+ #include "ppe_ds.h"
 +#include "ppe_flow.h"
  #include "ppe_flowtable.h"
  #include "ppe_regs.h"
  #include "ppe_vp.h"
-@@ -63,14 +64,26 @@
+@@ -67,11 +68,22 @@
  	u64 host_mac;		/* router (bridge) MAC; zero = inject all unicast */
  	int vp;			/* PPE port id, read by the ingress hook */
  	int refcnt;
@@ -292,6 +292,11 @@ Assisted-by: Claude:claude-opus-5-6
 +	int vp;
 +};
 +
+ /* Cumulative per hardware port, independent of device rebinds. */
+ struct ppe_vp_rx_pcpu {
+ 	struct u64_stats_sync syncp;
+@@ -85,7 +97,8 @@
+ 
  struct ppe_vp {
  	struct ppe_device *ppe_dev;
 -	struct mutex lock;		/* serialises slot allocation */
@@ -299,8 +304,8 @@ Assisted-by: Claude:claude-opus-5-6
 +	struct list_head peers;
  	struct notifier_block notifier;
  	bool inject_disabled;
- 	struct ppe_vp_slot slots[PPE_VP_SLOTS];
-@@ -377,15 +390,42 @@
+ 	struct ppe_vp_rx_pcpu __percpu *rx;
+@@ -394,15 +407,42 @@
  	rcu_assign_pointer(vp->slots[i].dev, NULL);
  }
  
@@ -346,7 +351,7 @@ Assisted-by: Claude:claude-opus-5-6
   *
   * Return: PPE port id (>= PPE_VP_PORT_BASE) on success, negative error
   * code on failure.
-@@ -394,7 +434,7 @@
+@@ -411,7 +451,7 @@
  	       int priority)
  {
  	struct ppe_vp *vp = ppe_dev->vp;
@@ -355,7 +360,7 @@ Assisted-by: Claude:claude-opus-5-6
  
  	if (!vp)
  		return -EOPNOTSUPP;
-@@ -406,43 +446,30 @@
+@@ -423,43 +463,30 @@
  	}
  
  	for (i = 0; i < PPE_VP_SLOTS; i++) {
@@ -415,7 +420,7 @@ Assisted-by: Claude:claude-opus-5-6
  	if (ret) {
  		/* Uplink interception is optional. Keep the independently useful
  		 * destination VP alive when the software hook is unavailable.
-@@ -454,10 +481,202 @@
+@@ -471,10 +498,202 @@
  	/* Seed the carrier state so a flow to a down VAP is not reported
  	 * as active by the flowtable's stuck-flow guard.
  	 */
@@ -620,7 +625,7 @@ Assisted-by: Claude:claude-opus-5-6
  }
  
  /**
-@@ -472,6 +691,7 @@
+@@ -489,6 +708,7 @@
  {
  	struct ppe_vp *vpt = ppe_dev->vp;
  	int i = vp - PPE_VP_PORT_BASE;
@@ -628,7 +633,7 @@ Assisted-by: Claude:claude-opus-5-6
  
  	if (!vpt || i < 0 || i >= PPE_VP_SLOTS)
  		return;
-@@ -490,7 +710,18 @@
+@@ -507,7 +727,18 @@
  
  	if (rcu_access_pointer(vpt->slots[i].dev))
  		ppe_vp_slot_release(ppe_dev, vpt, i);
@@ -647,7 +652,7 @@ Assisted-by: Claude:claude-opus-5-6
  }
  
  /* Change only the destination queue; the port remains valid for installed
-@@ -643,7 +874,8 @@
+@@ -732,7 +963,8 @@
  	struct net_device *dev = netdev_notifier_info_to_dev(ptr);
  	struct ppe_vp *vp = container_of(nb, struct ppe_vp, notifier);
  	bool cleared = false, carrier_up = false;
@@ -657,7 +662,7 @@ Assisted-by: Claude:claude-opus-5-6
  
  	switch (event) {
  	case NETDEV_UNREGISTER:
-@@ -677,20 +909,20 @@
+@@ -766,20 +998,20 @@
  		if (event == NETDEV_UNREGISTER) {
  			ppe_vp_slot_release(vp->ppe_dev, vp, i);
  			cleared = true;
@@ -683,7 +688,7 @@ Assisted-by: Claude:claude-opus-5-6
  	if (cleared)
  		synchronize_rcu();
  
-@@ -712,8 +944,10 @@
+@@ -808,8 +1040,10 @@
  
  	vp->ppe_dev = ppe_dev;
  	mutex_init(&vp->lock);
@@ -694,7 +699,7 @@ Assisted-by: Claude:claude-opus-5-6
  		ret = rhashtable_init(&vp->slots[i].flows,
  				      &ppe_vp_flow_params);
  		if (ret)
-@@ -757,6 +991,7 @@
+@@ -853,6 +1087,7 @@
  void ppe_vp_teardown(struct ppe_device *ppe_dev)
  {
  	struct ppe_vp *vp = ppe_dev->vp;
@@ -702,7 +707,7 @@ Assisted-by: Claude:claude-opus-5-6
  	int i;
  
  	if (!vp)
-@@ -778,6 +1013,10 @@
+@@ -874,6 +1109,10 @@
  		if (dev)
  			ppe_vp_slot_release(ppe_dev, vp, i);
  	}
@@ -715,7 +720,7 @@ Assisted-by: Claude:claude-opus-5-6
  	synchronize_rcu();
 --- a/drivers/net/ethernet/qualcomm/ppe/ppe_vp.h
 +++ b/drivers/net/ethernet/qualcomm/ppe/ppe_vp.h
-@@ -53,6 +53,14 @@
+@@ -54,6 +54,14 @@
  
  int ppe_vp_get(struct ppe_device *ppe_dev, struct net_device *dev,
  	       int priority);

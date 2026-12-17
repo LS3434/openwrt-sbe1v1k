@@ -182,14 +182,14 @@ Signed-off-by: Łukasz Szczur <lukasz2317@gmail.com>
   */
 --- a/drivers/net/ethernet/qualcomm/ppe/ppe_vp.c
 +++ b/drivers/net/ethernet/qualcomm/ppe/ppe_vp.c
-@@ -41,6 +41,7 @@
- #include <linux/rtnetlink.h>
+@@ -42,6 +42,7 @@
  #include <linux/regmap.h>
+ #include <linux/seq_file.h>
  #include <linux/skbuff.h>
 +#include <linux/tcp.h>
+ #include <linux/u64_stats_sync.h>
  
  #include <net/ip.h>
- 
 @@ -274,6 +275,19 @@
  	key.sport = ports[0];
  	key.dport = ports[1];
