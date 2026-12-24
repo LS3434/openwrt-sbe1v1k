@@ -1,0 +1,133 @@
+Subject: [PATCH] wifi: ath12k: select the band using Direct Switch
+
+Direct Switch is used for every station as soon as the platform supports it.
+That leaves no way out if it fails on a new platform.
+
+Add the ppe_ds_band module parameter. It can be changed at runtime and is
+off by default, so a reboot always restores the CPU path. Only one device
+can use Direct Switch at a time: stopping one restores the REO map of its
+partners, and a multi-link AP has one virtual port for all its devices.
+
+Experimental, for testing only.
+
+Assisted-by: Claude:claude-opus-5-6
+
+---
+--- a/drivers/net/wireless/ath/ath12k/wifi7/ppe_ds.c
++++ b/drivers/net/wireless/ath/ath12k/wifi7/ppe_ds.c
+@@ -30,6 +30,32 @@
+ #define ATH12K_DS_VP_COUNT 8
+ #define ATH12K_DS_VP_TABLE 0x00a44194
+ 
++/* Experimental: the band whose radio may use Direct Switch. It is read when
++ * a station is authorized, so a reboot always starts with it disabled.
++ */
++static unsigned int ppe_ds_band;
++
++static int ath12k_ds_set_band(const char *val, const struct kernel_param *kp)
++{
++	unsigned int band;
++	int ret;
++
++	ret = kstrtouint(val, 0, &band);
++	if (ret)
++		return ret;
++	if (band && band != 2 && band != 5 && band != 6)
++		return -EINVAL;
++	WRITE_ONCE(*(unsigned int *)kp->arg, band);
++	return 0;
++}
++
++static const struct kernel_param_ops ath12k_ds_band_ops = {
++	.set = ath12k_ds_set_band,
++	.get = param_get_uint,
++};
++module_param_cb(ppe_ds_band, &ath12k_ds_band_ops, &ppe_ds_band, 0644);
++MODULE_PARM_DESC(ppe_ds_band, "Band using PPE Direct Switch: 0 (off), 2, 5 or 6");
++
+ struct ath12k_ds_buffer {
+ 	struct list_head list;
+ 	struct ath12k_tx_desc_info *desc;
+@@ -660,6 +686,15 @@
+ 
+ 	if (ds->started)
+ 		return ds->stopped || ds->faulted ? -ESHUTDOWN : 0;
++	/* Stopping one device restores the REO map of all its partners, so
++	 * only one device can use Direct Switch until the next reboot.
++	 */
++	for (i = 0; i < ATH12K_MAX_DEVICES; i++) {
++		partner = ab->ag->dp_hw_grp.dp[i];
++		if (partner && partner != ds->dp && partner->ds &&
++		    READ_ONCE(partner->ds->started))
++			return -EBUSY;
++	}
+ 	for (i = 0; i < ATH12K_MAX_DEVICES; i++) {
+ 		partner = ab->ag->dp_hw_grp.dp[i];
+ 		if (!partner || !partner->ds_rx_bidir)
+@@ -757,6 +792,35 @@
+ 	return port;
+ }
+ 
++static bool ath12k_ds_band_enabled(struct ath12k_link_vif *arvif)
++{
++	struct ieee80211_vif *vif = arvif->ahvif->vif;
++	struct ieee80211_channel *chan = NULL;
++	struct ieee80211_bss_conf *conf;
++
++	if (arvif->link_id >= IEEE80211_MLD_MAX_NUM_LINKS)
++		return false;
++
++	rcu_read_lock();
++	conf = rcu_dereference(vif->link_conf[arvif->link_id]);
++	if (conf)
++		chan = conf->chanreq.oper.chan;
++	rcu_read_unlock();
++	if (!chan)
++		return false;
++
++	switch (READ_ONCE(ppe_ds_band)) {
++	case 2:
++		return chan->band == NL80211_BAND_2GHZ;
++	case 5:
++		return chan->band == NL80211_BAND_5GHZ;
++	case 6:
++		return chan->band == NL80211_BAND_6GHZ;
++	default:
++		return false;
++	}
++}
++
+ int ath12k_wifi7_ds_sta_state(struct ath12k *ar, struct ath12k_link_vif *arvif,
+ 			     struct ath12k_link_sta *arsta, bool enable)
+ {
+@@ -784,6 +848,12 @@
+ 	ds = ath12k_ab_to_dp(primary->ar->ab)->ds;
+ 	if (!ds)
+ 		return 0;
++	/* The virtual port of a multi-link AP is shared by all its devices and
++	 * can feed only one of them. Keep such an AP on the CPU path.
++	 */
++	if (!ath12k_ds_band_enabled(primary) ||
++	    hweight_long(links & GENMASK(IEEE80211_MLD_MAX_NUM_LINKS - 1, 0)) > 1)
++		enable = false;
+ 	mutex_lock(&ds->control_lock);
+ 	list_for_each_entry_safe(peer, tmp, &ds->peers, list) {
+ 		if (peer->ar != ar || peer->vdev != arvif->vdev_id ||
+@@ -830,6 +900,8 @@
+ 	spin_lock_bh(&ds->peer_lock);
+ 	list_add_tail(&peer->list, &ds->peers);
+ 	spin_unlock_bh(&ds->peer_lock);
++	ath12k_info(ds->dp->ab, "Direct Switch active for a station on %s\n",
++		    netdev_name(peer->dev));
+ unlock:
+ 	mutex_unlock(&ds->control_lock);
+ 	return ret;
+@@ -1078,7 +1150,7 @@
+ 		ds->debugfs = debugfs_create_file("direct_switch", 0600,
+ 						 dp->ab->debugfs_soc, ds,
+ 						 &ath12k_ds_stats_fops);
+-	ath12k_info(dp->ab, "native PPE Direct Switch rings registered (CPU fallback until authorization)\n");
++	ath12k_info(dp->ab, "native PPE Direct Switch rings registered (off, see ppe_ds_band)\n");
+ 	return 0;
+ 
+ fail:

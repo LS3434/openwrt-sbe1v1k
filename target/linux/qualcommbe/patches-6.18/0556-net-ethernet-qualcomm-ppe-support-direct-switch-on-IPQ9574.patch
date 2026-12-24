@@ -1,0 +1,107 @@
+Subject: [PATCH] net: ethernet: qualcomm: ppe: support Direct Switch on IPQ9574
+
+The Direct Switch transport is limited to IPQ5332. The vendor driver builds
+the same EDMA v2 PPE-DS code for IPQ95xx, with the same register layout.
+Rings 1 to 3 and queues 32 to 55 are free on IPQ9574 as well: the CPU path
+starts at Rx fill ring 4, Rx ring 20 and Tx ring 8, and uses queues 0 to 31.
+Its device tree already describes the interrupts of all rings.
+
+Accept IPQ9574 and provide three nodes there, as its boards have one WLAN
+device per band. IPQ5332 keeps two.
+
+Experimental, for testing only.
+
+Assisted-by: Claude:claude-opus-5-6
+
+---
+--- a/drivers/net/ethernet/qualcomm/ppe/ppe_ds.c
++++ b/drivers/net/ethernet/qualcomm/ppe/ppe_ds.c
+@@ -1,10 +1,11 @@
+ // SPDX-License-Identifier: GPL-2.0-only
+ /* Native PPE Direct Switch ring transport.
+  *
+- * The IPQ5332 resource layout and ring aliasing follow the Qualcomm QSDK
+- * nss-dp EDMA v2 PPE-DS implementation. PPE RXDESC aliases WLAN PPE2TCL;
+- * PPE TXDESC aliases WLAN REO2PPE. CPU work is limited to index handoff,
+- * batched buffer refill and completion, never per-packet skb transmission.
++ * The resource layout and ring aliasing follow the Qualcomm QSDK nss-dp
++ * EDMA v2 PPE-DS implementation, which IPQ5332 and IPQ9574 share. PPE
++ * RXDESC aliases WLAN PPE2TCL; PPE TXDESC aliases WLAN REO2PPE. CPU work is
++ * limited to index handoff, batched buffer refill and completion, never
++ * per-packet skb transmission.
+  */
+ 
+ #include <linux/debugfs.h>
+@@ -27,7 +28,7 @@
+ #include "ppe_regs.h"
+ #include "ppe_vp.h"
+ 
+-#define PPE_DS_NODES		2
++#define PPE_DS_NODES		3
+ #define PPE_DS_BATCH		64
+ #define PPE_DS_QUEUES		8
+ #define PPE_DS_QUEUE_BASE	32
+@@ -68,6 +69,7 @@
+ 
+ struct ppe_ds_provider {
+ 	struct ppe_device *ppe_dev;
++	int num_nodes;
+ 	struct qcom_ppe_ds *nodes[PPE_DS_NODES];
+ 	int irqs[PPE_DS_NODES][PPE_DS_IRQ_COUNT];
+ };
+@@ -618,10 +620,10 @@
+ 		ret = -EOPNOTSUPP;
+ 		goto unlock;
+ 	}
+-	for (node = 0; node < PPE_DS_NODES; node++)
++	for (node = 0; node < provider->num_nodes; node++)
+ 		if (!provider->nodes[node])
+ 			break;
+-	if (node == PPE_DS_NODES) {
++	if (node == provider->num_nodes) {
+ 		ret = -ENOSPC;
+ 		goto unlock;
+ 	}
+@@ -960,7 +962,7 @@
+ 	int i;
+ 
+ 	mutex_lock(&ppe_ds_lock);
+-	for (i = 0; i < PPE_DS_NODES; i++) {
++	for (i = 0; i < provider->num_nodes; i++) {
+ 		ds = provider->nodes[i];
+ 		if (!ds) {
+ 			seq_printf(seq, "node:%d unregistered\n", i);
+@@ -989,14 +991,22 @@
+ 	struct device_node *np;
+ 	unsigned long flags;
+ 	char name[24];
+-	int node, i, ret = 0;
++	int node, num_nodes, i, ret = 0;
+ 
+-	if (!of_device_is_compatible(ppe_dev->dev->of_node, "qcom,ipq5332-ppe"))
++	/* One node per WLAN device. The rings and queues used here are below
++	 * the ones the CPU path starts at on both SoCs.
++	 */
++	if (of_device_is_compatible(ppe_dev->dev->of_node, "qcom,ipq9574-ppe"))
++		num_nodes = 3;
++	else if (of_device_is_compatible(ppe_dev->dev->of_node, "qcom,ipq5332-ppe"))
++		num_nodes = 2;
++	else
+ 		return 0;
+ 	provider = kzalloc(sizeof(*provider), GFP_KERNEL);
+ 	if (!provider)
+ 		return -ENOMEM;
+ 	provider->ppe_dev = ppe_dev;
++	provider->num_nodes = num_nodes;
+ 	/* QSDK's SPF-bypass service retains L3/flow lookup, but prevents
+ 	 * bridge forwarding of unauthorised/missing wireless flows.
+ 	 */
+@@ -1025,7 +1035,7 @@
+ 		ret = -ENODEV;
+ 		goto free_provider;
+ 	}
+-	for (node = 0; node < PPE_DS_NODES; node++) {
++	for (node = 0; node < num_nodes; node++) {
+ 		for (i = 0; i < PPE_DS_IRQ_COUNT; i++) {
+ 			snprintf(name, sizeof(name), "%s_%u", irq_names[i], node + 1);
+ 			ret = of_irq_get_byname(np, name);
