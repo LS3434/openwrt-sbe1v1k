@@ -1,0 +1,82 @@
+Subject: [PATCH] net: ethernet: qualcomm: ppe: remove VLAN tags at virtual
+ port egress
+
+The tag of a VLAN uplink is kept on ingress, so that frames which are not
+offloaded reach the VLAN device. It has to be removed when an offloaded
+frame leaves towards a wireless device. The CPU path can do that in
+software, but Direct Switch passes the frame straight to the WLAN hardware.
+
+Virtual ports have their own egress VLAN settings, apart from those of the
+physical port which backs them. Set them to untagged.
+
+Experimental, for testing only.
+
+Assisted-by: Claude:claude-opus-5-6
+
+---
+--- a/drivers/net/ethernet/qualcomm/ppe/ppe_regs.h
++++ b/drivers/net/ethernet/qualcomm/ppe/ppe_regs.h
+@@ -845,6 +845,12 @@
+ #define PPE_TUNNEL_EG_VP_ENTRIES		256
+ #define PPE_TUNNEL_EG_VP_INC			0x10
+ #define PPE_TUNNEL_EG_VP_WORDS			2
++/* Egress VLAN settings of a virtual port, PPE_EG_VLAN_MODE_* encoding. */
++#define PPE_TUNNEL_EG_VP_W0_DEF_SVID_EN		BIT(12)
++#define PPE_TUNNEL_EG_VP_W0_DEF_CVID_EN		BIT(25)
++#define PPE_TUNNEL_EG_VP_W0_CTAG_MODE		GENMASK(28, 27)
++#define PPE_TUNNEL_EG_VP_W0_STAG_MODE		GENMASK(30, 29)
++#define PPE_TUNNEL_EG_VP_W0_VSI_TAG_MODE_EN	BIT(31)
+ #define PPE_TUNNEL_EG_VP_W1_VALID		BIT(11)
+ #define PPE_TUNNEL_EG_VP_W1_ID			GENMASK(18, 12)
+ 
+--- a/drivers/net/ethernet/qualcomm/ppe/ppe_vp.c
++++ b/drivers/net/ethernet/qualcomm/ppe/ppe_vp.c
+@@ -83,6 +83,37 @@
+ 	.automatic_shrinking = true,
+ };
+ 
++/* A wireless device takes untagged frames only. The tag of a VLAN uplink is
++ * kept on ingress for the CPU port, so remove it when a frame leaves through
++ * the virtual port. A virtual port has its own egress VLAN settings, apart
++ * from those of the physical port which backs it.
++ */
++static int ppe_vp_eg_untag(struct ppe_device *ppe_dev, int vp)
++{
++	u32 reg = PPE_TUNNEL_EG_VP_ADDR + PPE_TUNNEL_EG_VP_INC * vp;
++	u32 mask = PPE_TUNNEL_EG_VP_W0_DEF_SVID_EN |
++		   PPE_TUNNEL_EG_VP_W0_DEF_CVID_EN |
++		   PPE_TUNNEL_EG_VP_W0_CTAG_MODE |
++		   PPE_TUNNEL_EG_VP_W0_STAG_MODE |
++		   PPE_TUNNEL_EG_VP_W0_VSI_TAG_MODE_EN;
++	u32 val[PPE_TUNNEL_EG_VP_WORDS];
++	int ret;
++
++	ret = regmap_bulk_read(ppe_dev->regmap, reg, val, ARRAY_SIZE(val));
++	if (ret)
++		return ret;
++
++	dev_info(ppe_dev->dev, "VP %d egress VLAN settings were %08x\n",
++		 vp, val[0]);
++	if (!(val[0] & mask))
++		return 0;
++
++	/* PPE_EG_VLAN_MODE_UNTAGGED is zero for both tags. */
++	val[0] &= ~mask;
++
++	return regmap_bulk_write(ppe_dev->regmap, reg, val, ARRAY_SIZE(val));
++}
++
+ /* Program or tear down the L2_VP_PORT_TBL entry and unicast queue map
+  * of a virtual port. The field set mirrors the vendor driver's
+  * ppe_drv_port_alloc() for a wireless virtual port.
+@@ -119,6 +150,10 @@
+ 	reg = PPE_L2_VP_PORT_TBL_ADDR + PPE_L2_VP_PORT_TBL_INC * vp;
+ 
+ 	if (active) {
++		ret = ppe_vp_eg_untag(ppe_dev, vp);
++		if (ret)
++			return ret;
++
+ 		ret = ppe_queue_ucast_base_set(ppe_dev, queue_dst, res_start,
+ 					       EDMA_CPU_PORT_PROFILE_ID);
+ 		if (ret)

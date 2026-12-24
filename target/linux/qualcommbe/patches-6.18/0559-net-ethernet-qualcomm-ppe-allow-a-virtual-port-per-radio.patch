@@ -1,0 +1,749 @@
+Subject: [PATCH] net: ethernet: qualcomm: ppe: allow a virtual port per radio
+
+The net device of a multi-link AP covers several radios. It has a single
+virtual port, whose queue can lead to the Direct Switch rings of one radio
+only, so such an AP could not use Direct Switch.
+
+Let a Direct Switch client allocate a further port for its radio, and tell
+which stations are reached through it. The flowtable picks the port by the
+address of the station. All ports of a net device share the L3 interface of
+its default port, as the flows of the uplink direction match on it. Other
+stations stay on the default port, which delivers to the CPU.
+
+When a station changes its port, remove its flows from the former one. They
+go on in software and are offered for offload again.
+
+Experimental, for testing only.
+
+Assisted-by: Claude:claude-opus-5-6
+
+---
+--- a/drivers/net/ethernet/qualcomm/ppe/ppe_ds.c
++++ b/drivers/net/ethernet/qualcomm/ppe/ppe_ds.c
+@@ -25,6 +25,7 @@
+ #include "ppe.h"
+ #include "ppe_config.h"
+ #include "ppe_ds.h"
++#include "ppe_flowtable.h"
+ #include "ppe_regs.h"
+ #include "ppe_vp.h"
+ 
+@@ -859,6 +860,12 @@
+ }
+ EXPORT_SYMBOL_GPL(qcom_ppe_ds_stop);
+ 
++static void ppe_ds_vp_put(struct qcom_ppe_ds *ds, int vp)
++{
++	ppe_vp_peer_clear(ds->provider->ppe_dev, vp, NULL);
++	ppe_vp_put(ds->provider->ppe_dev, vp);
++}
++
+ int qcom_ppe_ds_unregister(struct qcom_ppe_ds *ds)
+ {
+ 	unsigned long flags;
+@@ -869,7 +876,7 @@
+ 		return ret;
+ 	for (i = 0; i < PPE_VP_SLOTS; i++)
+ 		if (ds->allocated_vps & BIT(i))
+-			ppe_vp_put(ds->provider->ppe_dev, PPE_VP_PORT_BASE + i);
++			ppe_ds_vp_put(ds, PPE_VP_PORT_BASE + i);
+ 	mutex_lock(&ppe_ds_lock);
+ 	spin_lock_irqsave(&ppe_ds_fault_lock, flags);
+ 	ds->provider->nodes[ds->ring - 1] = NULL;
+@@ -914,6 +921,47 @@
+ }
+ EXPORT_SYMBOL_GPL(qcom_ppe_ds_vp_alloc);
+ 
++int qcom_ppe_ds_vp_alloc_own(struct qcom_ppe_ds *ds, struct net_device *dev)
++{
++	int vp;
++
++	mutex_lock(&ds->lock);
++	if (ds->stopped || ds->faulted) {
++		vp = -ESHUTDOWN;
++	} else {
++		vp = ppe_vp_get_own(ds->provider->ppe_dev, dev);
++		if (vp >= 0)
++			ds->allocated_vps |= BIT(vp - PPE_VP_PORT_BASE);
++	}
++	mutex_unlock(&ds->lock);
++	return vp;
++}
++EXPORT_SYMBOL_GPL(qcom_ppe_ds_vp_alloc_own);
++
++int qcom_ppe_ds_peer_add(struct qcom_ppe_ds *ds, struct net_device *dev,
++			 const u8 *mac, int vp)
++{
++	int i = vp - PPE_VP_PORT_BASE, ret = -ENOENT;
++
++	if (i < 0 || i >= PPE_VP_SLOTS)
++		return -EINVAL;
++	mutex_lock(&ds->lock);
++	if (ds->allocated_vps & BIT(i))
++		ret = ppe_vp_peer_set(ds->provider->ppe_dev, dev, mac, vp);
++	mutex_unlock(&ds->lock);
++	if (!ret)
++		ppe_flowtable_peer_flush(ds->provider->ppe_dev, mac, vp, true);
++	return ret;
++}
++EXPORT_SYMBOL_GPL(qcom_ppe_ds_peer_add);
++
++void qcom_ppe_ds_peer_del(struct qcom_ppe_ds *ds, const u8 *mac, int vp)
++{
++	ppe_vp_peer_clear(ds->provider->ppe_dev, vp, mac);
++	ppe_flowtable_peer_flush(ds->provider->ppe_dev, mac, vp, false);
++}
++EXPORT_SYMBOL_GPL(qcom_ppe_ds_peer_del);
++
+ int qcom_ppe_ds_vp_route(struct qcom_ppe_ds *ds, int vp, bool direct)
+ {
+ 	int i = vp - PPE_VP_PORT_BASE, ret;
+@@ -947,7 +995,7 @@
+ 	ret = ppe_vp_queue_set(ds->provider->ppe_dev, vp, -1, 0);
+ 	if (!ret) {
+ 		ds->allocated_vps &= ~BIT(i);
+-		ppe_vp_put(ds->provider->ppe_dev, vp);
++		ppe_ds_vp_put(ds, vp);
+ 	}
+ unlock:
+ 	mutex_unlock(&ds->lock);
+--- a/drivers/net/ethernet/qualcomm/ppe/ppe_flowtable.c
++++ b/drivers/net/ethernet/qualcomm/ppe/ppe_flowtable.c
+@@ -217,6 +217,7 @@
+ 	int egress_vlan;
+ 	int tunnel;
+ 	int vp;
++	u8 vp_mac[ETH_ALEN];
+ 	int ivp;
+ 	struct ppe_vp_flow vp_flow;
+ 	u8 eport;
+@@ -1012,13 +1013,14 @@
+ 	return PPE_XLT_RULE_TBL_ENTRIES - PPE_L3_VLAN_UPLINKS + index;
+ }
+ 
+-/* The egress L3 interface a virtual port owns; its region starts
+- * where the VLAN-uplink one ends.
++/* The L3 interface of the net device a virtual port belongs to; its region
++ * starts where the VLAN-uplink one ends. Flows match on it, so all ports of
++ * a multi-link AP use the one of its default port.
+  */
+ static int ppe_ft_vp_l3_if(struct ppe_flowtable *ft, int vp)
+ {
+ 	return ppe_ft_vlan_l3_if(ft, PPE_L3_VLAN_UPLINKS) +
+-	       (vp - PPE_VP_PORT_BASE);
++	       (ppe_vp_default(ft->ppe_dev, vp) - PPE_VP_PORT_BASE);
+ }
+ 
+ /* Get a refcounted VLAN uplink slot of (port, VID), programming its
+@@ -2657,11 +2659,12 @@
+ 			}
+ 			dev_hold(flow->egress_dev);
+ 		} else {
+-			ret = ppe_vp_get(ft->ppe_dev, odev,
+-					 f->common.prio);
++			ret = ppe_vp_get_peer(ft->ppe_dev, odev, data.eth.dst,
++					      f->common.prio);
+ 			if (ret < 0)
+ 				goto err_prelock_ivp;
+ 			flow->vp = ret;
++			ether_addr_copy(flow->vp_mac, data.eth.dst);
+ 			nh.port = ret;
+ 			nh.l3_if = ppe_ft_vp_l3_if(ft, ret);
+ 		}
+@@ -2701,13 +2704,22 @@
+ 		}
+ 	}
+ 
+-	reject_reason = PPE_FT_REJECT_NAT;
+ 	/* The hardware rewrites one direction per flow: the translated
+ 	 * source of SNAT comes from the public IP table, the translated
+ 	 * destination of DNAT from the next hop, and the translated L4
+ 	 * port from the flow entry itself.
+ 	 */
+ 	mutex_lock(&ft->lock);
++	/* The station may have moved to another radio since its port was
++	 * looked up. ppe_flowtable_peer_flush() removes what is installed
++	 * by now, so do not add a stale flow after it.
++	 */
++	if (flow->vp >= 0 &&
++	    !ppe_vp_peer_current(ft->ppe_dev, flow->vp, flow->vp_mac)) {
++		ret = -EAGAIN;
++		goto err_vp;
++	}
++	reject_reason = PPE_FT_REJECT_NAT;
+ 	if (tunnel_flow) {
+ 		struct in6_addr local, remote;
+ 		int link, mtu;
+@@ -3145,6 +3157,59 @@
+ 	rhashtable_walk_exit(&iter);
+ }
+ 
++/**
++ * ppe_flowtable_peer_flush - Remove the flows on a station's former port
++ * @ppe_dev: PPE device
++ * @mac: address of the station
++ * @vp: virtual port
++ * @moved: remove the flows on any port but @vp, instead of those on @vp
++ *
++ * To be called after the port of the station has changed. The flows go on
++ * in software, which offers them for offload again.
++ */
++void ppe_flowtable_peer_flush(struct ppe_device *ppe_dev, const u8 *mac,
++			      int vp, bool moved)
++{
++	struct ppe_flowtable *ft = ppe_dev->flowtable;
++	unsigned long cookies[16];
++	struct rhashtable_iter iter;
++	struct ppe_ft_flow *flow;
++	int i, n;
++
++	if (!ft)
++		return;
++
++	/* Wait for a flow which was checked against the former port. */
++	mutex_lock(&ft->lock);
++	mutex_unlock(&ft->lock);
++
++	do {
++		n = 0;
++		rhashtable_walk_enter(&ft->flows, &iter);
++		rhashtable_walk_start(&iter);
++		while (n < ARRAY_SIZE(cookies) &&
++		       (flow = rhashtable_walk_next(&iter))) {
++			if (IS_ERR(flow)) {
++				if (PTR_ERR(flow) == -EAGAIN)
++					continue;
++				break;
++			}
++			if (flow->vp >= 0 && (flow->vp == vp) != moved &&
++			    ether_addr_equal(flow->vp_mac, mac))
++				cookies[n++] = flow->cookie;
++		}
++		rhashtable_walk_stop(&iter);
++		rhashtable_walk_exit(&iter);
++
++		/* Destroying a flow sleeps, so do it outside the walk. */
++		for (i = 0; i < n; i++) {
++			struct flow_cls_offload f = { .cookie = cookies[i] };
++
++			ppe_ft_flow_destroy(ft, &f);
++		}
++	} while (n == ARRAY_SIZE(cookies));
++}
++
+ /* RTNL serializes this check with bridge membership and VLAN changes. */
+ static bool ppe_ft_dsa_owns_dev(struct ppe_flowtable *ft,
+ 				struct net_device *dev)
+@@ -4018,6 +4083,17 @@
+ 		clear_bit(port, ppe_dev->carrier_ok);
+ }
+ 
++/* Let uplink frames of a virtual port match the flows of its net device. */
++int ppe_flowtable_vp_bind(struct ppe_device *ppe_dev, int vp)
++{
++	struct ppe_flowtable *ft = ppe_dev->flowtable;
++
++	if (!ft)
++		return -EOPNOTSUPP;
++
++	return ppe_port_l3_if_set(ppe_dev, vp, ppe_ft_vp_l3_if(ft, vp));
++}
++
+ /**
+  * ppe_flowtable_setup_tc - Bind a flow block to a PPE port
+  * @dev: PPE port net device
+--- a/drivers/net/ethernet/qualcomm/ppe/ppe_flowtable.h
++++ b/drivers/net/ethernet/qualcomm/ppe/ppe_flowtable.h
+@@ -14,4 +14,7 @@
+ int ppe_flowtable_setup_tc(struct net_device *dev, void *type_data);
+ void ppe_flowtable_debugfs_init(struct ppe_device *ppe_dev);
+ void ppe_flowtable_port_carrier(struct ppe_device *ppe_dev, int port, bool up);
++int ppe_flowtable_vp_bind(struct ppe_device *ppe_dev, int vp);
++void ppe_flowtable_peer_flush(struct ppe_device *ppe_dev, const u8 *mac,
++			      int vp, bool moved);
+ #endif
+--- a/drivers/net/ethernet/qualcomm/ppe/ppe_vp.c
++++ b/drivers/net/ethernet/qualcomm/ppe/ppe_vp.c
+@@ -48,6 +48,7 @@
+ #include "edma_tx.h"
+ #include "ppe.h"
+ #include "ppe_config.h"
++#include "ppe_flow.h"
+ #include "ppe_flowtable.h"
+ #include "ppe_regs.h"
+ #include "ppe_vp.h"
+@@ -63,14 +64,26 @@
+ 	u64 host_mac;		/* router (bridge) MAC; zero = inject all unicast */
+ 	int vp;			/* PPE port id, read by the ingress hook */
+ 	int refcnt;
++	int parent;		/* slot of the default port, -1 if this is one */
+ 	bool hook_registered;
+ 	bool poisoned;
+ 	bool miss_disabled;
+ };
+ 
++/* A station of a multi-link AP which is reached through one radio's own
++ * virtual port instead of the default port of the net device.
++ */
++struct ppe_vp_peer {
++	struct list_head list;
++	const struct net_device *dev;	/* identity only */
++	u8 mac[ETH_ALEN];
++	int vp;
++};
++
+ struct ppe_vp {
+ 	struct ppe_device *ppe_dev;
+-	struct mutex lock;		/* serialises slot allocation */
++	struct mutex lock;		/* serialises slot allocation, peers */
++	struct list_head peers;
+ 	struct notifier_block notifier;
+ 	bool inject_disabled;
+ 	struct ppe_vp_slot slots[PPE_VP_SLOTS];
+@@ -377,15 +390,42 @@
+ 	rcu_assign_pointer(vp->slots[i].dev, NULL);
+ }
+ 
++/* Bind a free slot to @dev. The caller holds vp->lock. */
++static int ppe_vp_slot_alloc(struct ppe_vp *vp, struct net_device *dev,
++			     int parent)
++{
++	int i, ret;
++
++	for (i = 0; i < PPE_VP_SLOTS; i++)
++		if (!vp->slots[i].poisoned &&
++		    !rcu_access_pointer(vp->slots[i].dev) &&
++		    !vp->slots[i].refcnt)
++			break;
++	if (i == PPE_VP_SLOTS)
++		return -ENOSPC;
++
++	ret = ppe_vp_hw_set(vp->ppe_dev, PPE_VP_PORT_BASE + i, true);
++	if (ret)
++		return ret;
++
++	/* Publish the mapping before its optional ingress hook goes live. */
++	vp->slots[i].refcnt = 1;
++	WRITE_ONCE(vp->slots[i].parent, parent);
++	WRITE_ONCE(vp->slots[i].miss_disabled, false);
++	rcu_assign_pointer(vp->slots[i].dev, dev);
++
++	return i;
++}
++
+ /**
+  * ppe_vp_get - Get a virtual port for a net device
+  * @ppe_dev: PPE device
+  * @dev: net device to bind
+  * @priority: netfilter priority of the flowtable installing the flow
+  *
+- * Return the PPE port id of a virtual port bound to @dev, allocating
+- * and programming one on first use and refcounting shared use. Must be
+- * paired with ppe_vp_put().
++ * Return the PPE port id of the default virtual port bound to @dev,
++ * allocating and programming one on first use and refcounting shared use.
++ * Must be paired with ppe_vp_put().
+  *
+  * Return: PPE port id (>= PPE_VP_PORT_BASE) on success, negative error
+  * code on failure.
+@@ -394,7 +434,7 @@
+ 	       int priority)
+ {
+ 	struct ppe_vp *vp = ppe_dev->vp;
+-	int free = -1, i, ret;
++	int i, ret;
+ 
+ 	if (!vp)
+ 		return -EOPNOTSUPP;
+@@ -406,43 +446,30 @@
+ 	}
+ 
+ 	for (i = 0; i < PPE_VP_SLOTS; i++) {
+-		if (rcu_access_pointer(vp->slots[i].dev) == dev) {
+-			/* One hook cannot represent two differently ordered
+-			 * flowtables. Keep the later rule in software.
+-			 */
+-			if (vp->slots[i].hook_registered &&
+-			    vp->slots[i].nf_ops.priority != priority) {
+-				mutex_unlock(&vp->lock);
+-				return -EOPNOTSUPP;
+-			}
+-			vp->slots[i].refcnt++;
++		if (rcu_access_pointer(vp->slots[i].dev) != dev ||
++		    vp->slots[i].parent >= 0)
++			continue;
++		/* One hook cannot represent two differently ordered
++		 * flowtables. Keep the later rule in software.
++		 */
++		if (vp->slots[i].hook_registered &&
++		    vp->slots[i].nf_ops.priority != priority) {
+ 			mutex_unlock(&vp->lock);
+-			return PPE_VP_PORT_BASE + i;
++			return -EOPNOTSUPP;
+ 		}
+-		if (free < 0 && !vp->slots[i].poisoned &&
+-		    !rcu_access_pointer(vp->slots[i].dev) &&
+-		    !vp->slots[i].refcnt)
+-			free = i;
+-	}
+-
+-	if (free < 0) {
++		vp->slots[i].refcnt++;
+ 		mutex_unlock(&vp->lock);
+-		return -ENOSPC;
++		return PPE_VP_PORT_BASE + i;
+ 	}
+ 
+-	ret = ppe_vp_hw_set(ppe_dev, PPE_VP_PORT_BASE + free, true);
+-	if (ret) {
++	i = ppe_vp_slot_alloc(vp, dev, -1);
++	if (i < 0) {
+ 		mutex_unlock(&vp->lock);
+-		return ret;
++		return i;
+ 	}
+ 
+-	/* Publish the mapping before its optional ingress hook goes live. */
+-	vp->slots[free].refcnt = 1;
+-	WRITE_ONCE(vp->slots[free].miss_disabled, false);
+-	rcu_assign_pointer(vp->slots[free].dev, dev);
+-
+-	ret = ppe_vp_hook_register(&vp->slots[free], dev,
+-				   PPE_VP_PORT_BASE + free, priority);
++	ret = ppe_vp_hook_register(&vp->slots[i], dev,
++				   PPE_VP_PORT_BASE + i, priority);
+ 	if (ret) {
+ 		/* Uplink interception is optional. Keep the independently useful
+ 		 * destination VP alive when the software hook is unavailable.
+@@ -454,10 +481,202 @@
+ 	/* Seed the carrier state so a flow to a down VAP is not reported
+ 	 * as active by the flowtable's stuck-flow guard.
+ 	 */
+-	ppe_flowtable_port_carrier(ppe_dev, PPE_VP_PORT_BASE + free,
++	ppe_flowtable_port_carrier(ppe_dev, PPE_VP_PORT_BASE + i,
++				   netif_carrier_ok(dev));
++
++	return PPE_VP_PORT_BASE + i;
++}
++
++/**
++ * ppe_vp_get_own - Get a further virtual port for a net device
++ * @ppe_dev: PPE device
++ * @dev: net device to bind
++ *
++ * The net device of a multi-link AP covers several radios, and each radio
++ * using Direct Switch needs a port which leads to its own rings. Such a port
++ * shares the L3 interface of the default port of @dev, which it keeps
++ * referenced, and is only used by stations set with ppe_vp_peer_set().
++ * Must be paired with ppe_vp_put().
++ *
++ * Return: PPE port id on success, negative error code on failure.
++ */
++int ppe_vp_get_own(struct ppe_device *ppe_dev, struct net_device *dev)
++{
++	struct ppe_vp *vp = ppe_dev->vp;
++	int parent, i, ret;
++
++	parent = ppe_vp_get(ppe_dev, dev, 0);
++	if (parent < 0)
++		return parent;
++
++	mutex_lock(&vp->lock);
++	i = ppe_vp_slot_alloc(vp, dev, parent - PPE_VP_PORT_BASE);
++	mutex_unlock(&vp->lock);
++	if (i < 0) {
++		ppe_vp_put(ppe_dev, parent);
++		return i;
++	}
++
++	/* Uplink frames of the radio arrive with this port as their source.
++	 * They have to match the flows of the net device.
++	 */
++	ret = ppe_flowtable_vp_bind(ppe_dev, PPE_VP_PORT_BASE + i);
++	if (ret) {
++		ppe_vp_put(ppe_dev, PPE_VP_PORT_BASE + i);
++		return ret;
++	}
++	ppe_flowtable_port_carrier(ppe_dev, PPE_VP_PORT_BASE + i,
+ 				   netif_carrier_ok(dev));
+ 
+-	return PPE_VP_PORT_BASE + free;
++	return PPE_VP_PORT_BASE + i;
++}
++
++static struct ppe_vp_peer *ppe_vp_peer_find(struct ppe_vp *vp,
++					    const struct net_device *dev,
++					    const u8 *mac)
++{
++	struct ppe_vp_peer *peer;
++
++	lockdep_assert_held(&vp->lock);
++	list_for_each_entry(peer, &vp->peers, list)
++		if (peer->dev == dev && ether_addr_equal(peer->mac, mac))
++			return peer;
++	return NULL;
++}
++
++/**
++ * ppe_vp_get_peer - Get the virtual port which leads to a station
++ * @ppe_dev: PPE device
++ * @dev: wireless net device
++ * @mac: address of the station
++ * @priority: netfilter priority of the flowtable installing the flow
++ *
++ * Return: the port set with ppe_vp_peer_set(), or the default port of @dev.
++ */
++int ppe_vp_get_peer(struct ppe_device *ppe_dev, struct net_device *dev,
++		    const u8 *mac, int priority)
++{
++	struct ppe_vp *vp = ppe_dev->vp;
++	struct ppe_vp_slot *parent;
++	struct ppe_vp_peer *peer;
++	int port, i;
++
++	if (!vp)
++		return -EOPNOTSUPP;
++
++	mutex_lock(&vp->lock);
++	peer = ppe_vp_peer_find(vp, dev, mac);
++	if (!peer) {
++		mutex_unlock(&vp->lock);
++		return ppe_vp_get(ppe_dev, dev, priority);
++	}
++	port = peer->vp;
++	i = port - PPE_VP_PORT_BASE;
++	parent = &vp->slots[vp->slots[i].parent];
++	if (vp->inject_disabled || !rcu_access_pointer(vp->slots[i].dev))
++		port = -ESHUTDOWN;
++	else if (parent->hook_registered && parent->nf_ops.priority != priority)
++		port = -EOPNOTSUPP;
++	else
++		vp->slots[i].refcnt++;
++	mutex_unlock(&vp->lock);
++
++	return port;
++}
++
++/* Tell whether a flow to @mac still belongs on the port it was given. */
++bool ppe_vp_peer_current(struct ppe_device *ppe_dev, int port, const u8 *mac)
++{
++	int i = port - PPE_VP_PORT_BASE;
++	struct ppe_vp *vp = ppe_dev->vp;
++	const struct net_device *dev;
++	struct ppe_vp_peer *peer;
++	bool current_port = true;
++
++	if (!vp || i < 0 || i >= PPE_VP_SLOTS)
++		return true;
++
++	mutex_lock(&vp->lock);
++	dev = rcu_access_pointer(vp->slots[i].dev);
++	if (dev) {
++		peer = ppe_vp_peer_find(vp, dev, mac);
++		current_port = peer ? peer->vp == port :
++				      vp->slots[i].parent < 0;
++	}
++	mutex_unlock(&vp->lock);
++
++	return current_port;
++}
++
++/* Lead a station of @dev through @port, a port of ppe_vp_get_own(). The
++ * caller removes the flows which were installed for another port.
++ */
++int ppe_vp_peer_set(struct ppe_device *ppe_dev, struct net_device *dev,
++		    const u8 *mac, int port)
++{
++	int i = port - PPE_VP_PORT_BASE, ret = 0;
++	struct ppe_vp *vp = ppe_dev->vp;
++	struct ppe_vp_peer *peer;
++
++	if (!vp || i < 0 || i >= PPE_VP_SLOTS)
++		return -EINVAL;
++
++	mutex_lock(&vp->lock);
++	if (rcu_access_pointer(vp->slots[i].dev) != dev ||
++	    vp->slots[i].parent < 0) {
++		ret = -EINVAL;
++		goto unlock;
++	}
++	peer = ppe_vp_peer_find(vp, dev, mac);
++	if (!peer) {
++		peer = kzalloc(sizeof(*peer), GFP_KERNEL);
++		if (!peer) {
++			ret = -ENOMEM;
++			goto unlock;
++		}
++		peer->dev = dev;
++		ether_addr_copy(peer->mac, mac);
++		list_add_tail(&peer->list, &vp->peers);
++	}
++	peer->vp = port;
++unlock:
++	mutex_unlock(&vp->lock);
++	return ret;
++}
++
++/* Forget one station of @port, or all of them if @mac is NULL. */
++void ppe_vp_peer_clear(struct ppe_device *ppe_dev, int port, const u8 *mac)
++{
++	struct ppe_vp *vp = ppe_dev->vp;
++	struct ppe_vp_peer *peer, *tmp;
++
++	if (!vp)
++		return;
++
++	mutex_lock(&vp->lock);
++	list_for_each_entry_safe(peer, tmp, &vp->peers, list) {
++		if (peer->vp != port ||
++		    (mac && !ether_addr_equal(peer->mac, mac)))
++			continue;
++		list_del(&peer->list);
++		kfree(peer);
++	}
++	mutex_unlock(&vp->lock);
++}
++
++/* The default port of the net device which @port belongs to. The caller
++ * holds a reference to @port, which keeps the default port in place.
++ */
++int ppe_vp_default(struct ppe_device *ppe_dev, int port)
++{
++	int i = port - PPE_VP_PORT_BASE, parent;
++	struct ppe_vp *vp = ppe_dev->vp;
++
++	if (!vp || i < 0 || i >= PPE_VP_SLOTS)
++		return port;
++	parent = READ_ONCE(vp->slots[i].parent);
++
++	return parent < 0 ? port : PPE_VP_PORT_BASE + parent;
+ }
+ 
+ /**
+@@ -472,6 +691,7 @@
+ {
+ 	struct ppe_vp *vpt = ppe_dev->vp;
+ 	int i = vp - PPE_VP_PORT_BASE;
++	int parent;
+ 
+ 	if (!vpt || i < 0 || i >= PPE_VP_SLOTS)
+ 		return;
+@@ -490,7 +710,18 @@
+ 
+ 	if (rcu_access_pointer(vpt->slots[i].dev))
+ 		ppe_vp_slot_release(ppe_dev, vpt, i);
++	parent = vpt->slots[i].parent;
++	if (parent >= 0) {
++		/* Do not leave the L3 interface of this net device behind for
++		 * the next user of the slot.
++		 */
++		ppe_port_l3_if_set(ppe_dev, vp, -1);
++		WRITE_ONCE(vpt->slots[i].parent, -1);
++	}
+ 	mutex_unlock(&vpt->lock);
++
++	if (parent >= 0)
++		ppe_vp_put(ppe_dev, PPE_VP_PORT_BASE + parent);
+ }
+ 
+ /* Change only the destination queue; the port remains valid for installed
+@@ -643,7 +874,8 @@
+ 	struct net_device *dev = netdev_notifier_info_to_dev(ptr);
+ 	struct ppe_vp *vp = container_of(nb, struct ppe_vp, notifier);
+ 	bool cleared = false, carrier_up = false;
+-	int carrier = -1, i;
++	unsigned long ports = 0;
++	int i;
+ 
+ 	switch (event) {
+ 	case NETDEV_UNREGISTER:
+@@ -677,20 +909,20 @@
+ 		if (event == NETDEV_UNREGISTER) {
+ 			ppe_vp_slot_release(vp->ppe_dev, vp, i);
+ 			cleared = true;
+-			carrier = PPE_VP_PORT_BASE + i;
+ 		} else {
+ 			if (event == NETDEV_CHANGEUPPER)
+ 				WRITE_ONCE(vp->slots[i].host_mac,
+ 					   ppe_vp_host_mac(bound));
+-			carrier = PPE_VP_PORT_BASE + i;
+ 			carrier_up = netif_carrier_ok(dev);
+ 		}
+-		break;
++		/* A multi-link AP can own further ports. */
++		__set_bit(i, &ports);
+ 	}
+ 	mutex_unlock(&vp->lock);
+ 
+-	if (carrier >= 0)
+-		ppe_flowtable_port_carrier(vp->ppe_dev, carrier, carrier_up);
++	for_each_set_bit(i, &ports, PPE_VP_SLOTS)
++		ppe_flowtable_port_carrier(vp->ppe_dev, PPE_VP_PORT_BASE + i,
++					   carrier_up);
+ 	if (cleared)
+ 		synchronize_rcu();
+ 
+@@ -712,8 +944,10 @@
+ 
+ 	vp->ppe_dev = ppe_dev;
+ 	mutex_init(&vp->lock);
++	INIT_LIST_HEAD(&vp->peers);
+ 	vp->notifier.notifier_call = ppe_vp_netdev_event;
+ 	for (i = 0; i < PPE_VP_SLOTS; i++) {
++		vp->slots[i].parent = -1;
+ 		ret = rhashtable_init(&vp->slots[i].flows,
+ 				      &ppe_vp_flow_params);
+ 		if (ret)
+@@ -757,6 +991,7 @@
+ void ppe_vp_teardown(struct ppe_device *ppe_dev)
+ {
+ 	struct ppe_vp *vp = ppe_dev->vp;
++	struct ppe_vp_peer *peer, *tmp;
+ 	int i;
+ 
+ 	if (!vp)
+@@ -778,6 +1013,10 @@
+ 		if (dev)
+ 			ppe_vp_slot_release(ppe_dev, vp, i);
+ 	}
++	list_for_each_entry_safe(peer, tmp, &vp->peers, list) {
++		list_del(&peer->list);
++		kfree(peer);
++	}
+ 	mutex_unlock(&vp->lock);
+ 
+ 	synchronize_rcu();
+--- a/drivers/net/ethernet/qualcomm/ppe/ppe_vp.h
++++ b/drivers/net/ethernet/qualcomm/ppe/ppe_vp.h
+@@ -53,6 +53,14 @@
+ 
+ int ppe_vp_get(struct ppe_device *ppe_dev, struct net_device *dev,
+ 	       int priority);
++int ppe_vp_get_own(struct ppe_device *ppe_dev, struct net_device *dev);
++int ppe_vp_get_peer(struct ppe_device *ppe_dev, struct net_device *dev,
++		    const u8 *mac, int priority);
++bool ppe_vp_peer_current(struct ppe_device *ppe_dev, int port, const u8 *mac);
++int ppe_vp_peer_set(struct ppe_device *ppe_dev, struct net_device *dev,
++		    const u8 *mac, int port);
++void ppe_vp_peer_clear(struct ppe_device *ppe_dev, int port, const u8 *mac);
++int ppe_vp_default(struct ppe_device *ppe_dev, int port);
+ void ppe_vp_put(struct ppe_device *ppe_dev, int vp);
+ int ppe_vp_queue_set(struct ppe_device *ppe_dev, int vp, int queue, int profile);
+ struct net_device *ppe_vp_dev(struct ppe_device *ppe_dev, int vp);
+--- a/include/linux/soc/qcom/ppe-ds.h
++++ b/include/linux/soc/qcom/ppe-ds.h
+@@ -71,5 +71,14 @@
+ int qcom_ppe_ds_vp_alloc(struct qcom_ppe_ds *ds, struct net_device *dev);
+ int qcom_ppe_ds_vp_route(struct qcom_ppe_ds *ds, int vp, bool direct);
+ int qcom_ppe_ds_vp_free(struct qcom_ppe_ds *ds, int vp);
++/* The net device of a multi-link AP covers several WLAN devices. Each of
++ * them allocates a VP of its own there, which carries only the stations
++ * added to it. Others stay on the default VP, which delivers to the CPU.
++ * Process context only, both peer functions remove outdated flows.
++ */
++int qcom_ppe_ds_vp_alloc_own(struct qcom_ppe_ds *ds, struct net_device *dev);
++int qcom_ppe_ds_peer_add(struct qcom_ppe_ds *ds, struct net_device *dev,
++			 const u8 *mac, int vp);
++void qcom_ppe_ds_peer_del(struct qcom_ppe_ds *ds, const u8 *mac, int vp);
+ 
+ #endif

@@ -1,0 +1,158 @@
+Subject: [PATCH] wifi: ath12k: use Direct Switch on multi-link APs
+
+Give each radio of a multi-link AP a virtual port of its own and lead the
+stations of that radio through it. An ordinary station uses only the radio
+it is associated with, so its frames stay on one device.
+
+Multi-link stations remain on the CPU path, as their frames can arrive on
+any device of the group.
+
+Experimental, for testing only.
+
+Assisted-by: Claude:claude-opus-5-6
+
+---
+--- a/drivers/net/wireless/ath/ath12k/wifi7/ppe_ds.c
++++ b/drivers/net/wireless/ath/ath12k/wifi7/ppe_ds.c
+@@ -118,6 +118,10 @@
+ 	u8 addr[ETH_ALEN];
+ 	u8 mld_addr[ETH_ALEN];
+ 	struct net_device *dev;
++	/* Port of this radio which the station uses, or -1 if it uses the
++	 * default port of the net device.
++	 */
++	int own_port;
+ };
+ 
+ struct ath12k_ds {
+@@ -727,8 +731,8 @@
+ 	/* Firmware uses logical destination 6. QSDK maps that slot to
+ 	 * hardware destination 11 (PPE); ordinary REO setup does not.
+ 	 * Only this device's REO delivers to its REO2PPE ring, because
+-	 * multi-link APs stay on the CPU path. Leave the other devices of
+-	 * the group alone, they may run Direct Switch on their own.
++	 * multi-link stations stay on the CPU path. Leave the other devices
++	 * of the group alone, they may run Direct Switch on their own.
+ 	 */
+ 	reg = HAL_SEQ_WCSS_UMAC_REO_REG + HAL_REO1_DEST_RING_CTRL_IX_0;
+ 	val = ath12k_hif_read32(ab, reg);
+@@ -782,15 +786,21 @@
+ 			 HAL_TX_BANK_CONFIG_PMAC_ID);
+ 	bank_config |= FIELD_PREP(HAL_TX_BANK_CONFIG_ENCAP_TYPE,
+ 				  HAL_TCL_ENCAP_TYPE_ETHERNET);
+-	/* One AP MLD has one VP. QSDK uses wildcard LMAC and disables the
+-	 * vdev check in the shared bank so the primary UMAC can find its
+-	 * partner-link AST rather than reporting a vdev mismatch.
++	/* QSDK uses wildcard LMAC and disables the vdev check in the bank, so
++	 * that a primary UMAC can find its partner-link AST rather than
++	 * reporting a vdev mismatch.
+ 	 */
+ 	bank_config |= FIELD_PREP(HAL_TX_BANK_CONFIG_PMAC_ID, 3);
+ 	bank = ath12k_dp_tx_get_bank_config(ds->dp, bank_config);
+ 	if (bank < 0)
+ 		return -ENOSPC;
+-	port = qcom_ppe_ds_vp_alloc(ds->handle, wdev->netdev);
++	/* The net device of an AP MLD covers several devices, which need a
++	 * port each. Its default port stays with the CPU path.
++	 */
++	if (ieee80211_vif_is_mld(vif->vif))
++		port = qcom_ppe_ds_vp_alloc_own(ds->handle, wdev->netdev);
++	else
++		port = qcom_ppe_ds_vp_alloc(ds->handle, wdev->netdev);
+ 	if (port < 0) {
+ 		ath12k_dp_tx_put_bank_profile(ds->dp, bank);
+ 		return port;
+@@ -842,6 +852,8 @@
+ 			     struct ath12k_link_sta *arsta, bool enable)
+ {
+ 	struct ath12k_sta *ahsta = arsta->ahsta;
++	struct ieee80211_sta *sta = container_of((void *)ahsta,
++						 struct ieee80211_sta, drv_priv);
+ 	struct ath12k_link_vif *primary;
+ 	struct ath12k_ds_peer *peer, *tmp;
+ 	struct ath12k_ds *ds;
+@@ -856,20 +868,26 @@
+ 	 */
+ 	if (ahsta->enable_4addr)
+ 		enable = false;
+-	link = ahsta->primary_link_id;
+-	if (link >= IEEE80211_MLD_MAX_NUM_LINKS || !(links & BIT(link)))
+-		return 0;
+-	primary = arvif->ahvif->link[link];
++	/* The primary link is only set for multi-link stations. Another one
++	 * uses just the link it is associated on.
++	 */
++	if (sta->mlo) {
++		link = ahsta->primary_link_id;
++		if (link >= IEEE80211_MLD_MAX_NUM_LINKS || !(links & BIT(link)))
++			return 0;
++		primary = arvif->ahvif->link[link];
++	} else {
++		primary = arvif;
++	}
+ 	if (!primary || !primary->ar)
+ 		return 0;
+ 	ds = ath12k_ab_to_dp(primary->ar->ab)->ds;
+ 	if (!ds)
+ 		return 0;
+-	/* The virtual port of a multi-link AP is shared by all its devices and
+-	 * can feed only one of them. Keep such an AP on the CPU path.
++	/* Frames of a multi-link station can arrive on any device of the
++	 * group, whose REO is not set up for that. Keep it on the CPU path.
+ 	 */
+-	if (!ath12k_ds_band_enabled(primary) ||
+-	    hweight_long(links & GENMASK(IEEE80211_MLD_MAX_NUM_LINKS - 1, 0)) > 1)
++	if (!ath12k_ds_band_enabled(primary) || sta->mlo)
+ 		enable = false;
+ 	mutex_lock(&ds->control_lock);
+ 	list_for_each_entry_safe(peer, tmp, &ds->peers, list) {
+@@ -877,6 +895,9 @@
+ 		    !ether_addr_equal(peer->addr, arsta->addr))
+ 			continue;
+ 		if (!enable) {
++			if (peer->own_port >= 0)
++				qcom_ppe_ds_peer_del(ds->handle, peer->addr,
++						     peer->own_port);
+ 			ret = ath12k_wmi_config_peer_ds(ar, peer->addr, peer->vdev, 0, false);
+ 			if (ret)
+ 				ath12k_ds_fault(ds);
+@@ -910,13 +931,17 @@
+ 	peer->vdev = arvif->vdev_id;
+ 	peer->vif = arvif->ahvif;
+ 	ether_addr_copy(peer->addr, arsta->addr);
+-	ether_addr_copy(peer->mld_addr,
+-			container_of((void *)ahsta, struct ieee80211_sta, drv_priv)->addr);
++	ether_addr_copy(peer->mld_addr, sta->addr);
++	peer->own_port = ieee80211_vif_is_mld(arvif->ahvif->vif) ? port : -1;
+ 	peer->dev = ieee80211_vif_to_wdev(arvif->ahvif->vif)->netdev;
+ 	dev_hold(peer->dev);
+ 	spin_lock_bh(&ds->peer_lock);
+ 	list_add_tail(&peer->list, &ds->peers);
+ 	spin_unlock_bh(&ds->peer_lock);
++	if (peer->own_port >= 0 &&
++	    qcom_ppe_ds_peer_add(ds->handle, peer->dev, peer->addr, port))
++		ath12k_warn(ds->dp->ab, "Direct Switch transmit unavailable for a station on %s\n",
++			    netdev_name(peer->dev));
+ 	ath12k_info(ds->dp->ab, "Direct Switch active for a station on %s\n",
+ 		    netdev_name(peer->dev));
+ unlock:
+@@ -937,7 +962,8 @@
+ 
+ 	for (n = 0; n < ATH12K_MAX_DEVICES; n++) {
+ 		dp = ag->dp_hw_grp.dp[n];
+-		if (!dp || !dp->ds)
++		/* The other links of an AP MLD have ports of their own. */
++		if (!dp || !dp->ds || dp != ath12k_ab_to_dp(arvif->ar->ab))
+ 			continue;
+ 		ds = dp->ds;
+ 		fault = false;
+@@ -946,6 +972,9 @@
+ 			list_for_each_entry_safe(peer, tmp, &ds->peers, list) {
+ 				if (peer->vif != arvif->ahvif)
+ 					continue;
++				if (peer->own_port >= 0)
++					qcom_ppe_ds_peer_del(ds->handle, peer->addr,
++							     peer->own_port);
+ 				if (!test_bit(ATH12K_FLAG_CRASH_FLUSH,
+ 					      &peer->ar->ab->dev_flags) &&
+ 				    ath12k_wmi_config_peer_ds(peer->ar, peer->addr,
