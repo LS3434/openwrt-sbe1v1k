@@ -1,0 +1,27 @@
+From: Robin L <robin@leblon.tech>
+Date: Sun, 20 Dec 2026 12:00:00 +0100
+Subject: [PATCH] net: ethernet: qualcomm: ppe: set frame limits at port creation
+
+Fix for the PPE offload series (openwrt PR 24178), found on an Alta
+Labs Route10 (IPQ9574).
+
+The MRU and MTU limits of a port were only written from the MTU change
+handler. Write them once when the port is created, so that the limits
+match the MTU the port starts with.
+
+Assisted-by: hermes-agent:claude-fable-5-2
+Signed-off-by: Robin L <robin@leblon.tech>
+---
+--- a/drivers/net/ethernet/qualcomm/ppe/edma_port.c
++++ b/drivers/net/ethernet/qualcomm/ppe/edma_port.c
+@@ -538,6 +538,10 @@
+ 	if (ret)
+ 		goto l3_setup_fail;
+ 
++	ret = ppe_port_set_maxframe(port, netdev->mtu);
++	if (ret)
++		goto l3_setup_fail;
++
+ 	ret = edma_port_stats_alloc(netdev);
+ 	if (ret) {
+ 		netdev_dbg(netdev, "EDMA port stats alloc failed\n");

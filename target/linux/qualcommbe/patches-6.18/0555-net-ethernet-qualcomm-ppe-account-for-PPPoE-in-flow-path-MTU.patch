@@ -1,0 +1,29 @@
+Subject: [PATCH] net: ethernet: qualcomm: ppe: account for the PPPoE header in
+ the flow path MTU
+
+The path MTU of a flow is the MTU of the egress port. For a flow which gets
+a PPPoE header pushed that is eight bytes too much: packets of 1493 to 1500
+bytes are forwarded as oversized frames instead of being punted, so the
+sender never gets an ICMP error.
+
+---
+--- a/drivers/net/ethernet/qualcomm/ppe/ppe_flowtable.c
++++ b/drivers/net/ethernet/qualcomm/ppe/ppe_flowtable.c
+@@ -21,6 +21,7 @@
+ #include <linux/hashtable.h>
+ #include <linux/if_arp.h>
+ #include <linux/if_bridge.h>
++#include <linux/if_pppox.h>
+ #include <linux/if_vlan.h>
+ #include <linux/ip.h>
+ #include <linux/jhash.h>
+@@ -2517,6 +2518,9 @@
+ 	}
+ 
+ 	flow->entry.pmtu = odev->mtu;
++	/* The PPPoE header takes its share of the frame. */
++	if (data.pppoe_sid >= 0)
++		flow->entry.pmtu -= PPPOE_SES_HLEN;
+ 
+ 	/* The PPPoE L3 interface carries the session ID, so it needs
+ 	 * the source MAC rewrite of the rule to be complete.

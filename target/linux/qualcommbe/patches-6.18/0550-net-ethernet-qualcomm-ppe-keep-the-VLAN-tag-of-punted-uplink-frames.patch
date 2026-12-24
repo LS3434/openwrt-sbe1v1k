@@ -1,0 +1,44 @@
+From: Robin L <robin@leblon.tech>
+Date: Sun, 20 Dec 2026 12:00:00 +0100
+Subject: [PATCH] net: ethernet: qualcomm: ppe: keep the uplink VLAN tag towards the CPU
+
+Fix for the PPE offload series (openwrt PR 24178), found on an Alta
+Labs Route10 (IPQ9574).
+
+The ingress rule of a routed VLAN uplink deleted the C-tag, so every frame
+of that VLAN that was not offloaded reached the CPU untagged and missed
+the VLAN device. PPPoE over a VLAN could not finish LCP. Assign the VSI
+only, and let the egress tag policy of that VSI remove the tag towards the
+other ports while leaving it in place towards the CPU port.
+
+[Rebased onto the DSA and QinQ changes of JiaY-shi/openwrt flint3e-support;
+DSA uplinks keep their tag on every port as before.]
+
+Assisted-by: hermes-agent:claude-fable-5-2
+Signed-off-by: Robin L <robin@leblon.tech>
+---
+--- a/drivers/net/ethernet/qualcomm/ppe/ppe_flowtable.c
++++ b/drivers/net/ethernet/qualcomm/ppe/ppe_flowtable.c
+@@ -1131,7 +1131,12 @@
+ 	if (ret)
+ 		return ret;
+ 
+-	eg_modes = 0;
++	/* What is not offloaded still has to reach the VLAN device above the
++	 * port, PPP control frames first of all: keep the tag towards the CPU
++	 * port and remove it towards every other port on egress, instead of
++	 * deleting it on ingress.
++	 */
++	eg_modes = PPE_EG_VLAN_MODE_UNMODIFIED;
+ 	if (keep_tag)
+ 		for (p = 0; p < ft->ppe_dev->num_ports; p++)
+ 			eg_modes |= PPE_EG_VLAN_MODE_UNMODIFIED << (p * 2);
+@@ -1155,7 +1160,7 @@
+ 	}
+ 	ret = ppe_ing_stacked_xlt_rule_set(ft->ppe_dev, ppe_ft_vlan_xlt(i),
+ 					   BIT(port), vid, svid,
+-					   ppe_ft_vlan_vsi(i), !keep_tag);
++					   ppe_ft_vlan_vsi(i), false);
+ 	if (ret) {
+ 		err = ppe_ing_xlt_rule_clear(ft->ppe_dev,
+ 					     ppe_ft_vlan_xlt(i));

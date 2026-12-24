@@ -1,0 +1,50 @@
+From: Robin L <robin@leblon.tech>
+Date: Sun, 20 Dec 2026 12:00:00 +0100
+Subject: [PATCH] net: ethernet: qualcomm: ppe: allow VLAN tags in the egress frame limit
+
+Fix for the PPE offload series (openwrt PR 24178), found on an Alta
+Labs Route10 (IPQ9574).
+
+A flow that leaves through a VLAN uplink gets its tag pushed by the next
+hop, and that tag counts against the port's egress frame limit of
+MTU + ETH_HLEN. Full-size packets of an offloaded PPPoE-over-VLAN uplink
+were dropped with drop code 80. Leave room for two tags.
+
+Assisted-by: hermes-agent:claude-fable-5-2
+Signed-off-by: Robin L <robin@leblon.tech>
+---
+--- a/drivers/net/ethernet/qualcomm/ppe/ppe_port.c
++++ b/drivers/net/ethernet/qualcomm/ppe/ppe_port.c
+@@ -648,6 +648,7 @@
+ 	struct ppe_device *ppe_dev = ppe_port->ppe_dev;
+ 	u32 reg, val, mru_mtu_val[3];
+ 	int port = ppe_port->port_id;
++	int mtu_size;
+ 	int ret;
+ 
+ 	/* The max frame size should be MTU added by ETH_HLEN in PPE. */
+@@ -657,8 +658,14 @@
+ 	if (maxframe_size > PPE_PORT_MAC_MAX_FRAME_SIZE - ETH_FCS_LEN)
+ 		return -EINVAL;
+ 
++	/* A tag pushed on egress by a hardware-forwarded flow counts against
++	 * the egress limit: leave room for two.
++	 */
++	mtu_size = min(maxframe_size + 2 * 4,
++		       PPE_PORT_MAC_MAX_FRAME_SIZE - ETH_FCS_LEN);
++
+ 	reg = PPE_MC_MTU_CTRL_TBL_ADDR + PPE_MC_MTU_CTRL_TBL_INC * port;
+-	val = FIELD_PREP(PPE_MC_MTU_CTRL_TBL_MTU, maxframe_size);
++	val = FIELD_PREP(PPE_MC_MTU_CTRL_TBL_MTU, mtu_size);
+ 	ret = regmap_update_bits(ppe_dev->regmap, reg,
+ 				 PPE_MC_MTU_CTRL_TBL_MTU,
+ 				 val);
+@@ -672,7 +679,7 @@
+ 		return ret;
+ 
+ 	PPE_MRU_MTU_CTRL_SET_MRU(mru_mtu_val, maxframe_size);
+-	PPE_MRU_MTU_CTRL_SET_MTU(mru_mtu_val, maxframe_size);
++	PPE_MRU_MTU_CTRL_SET_MTU(mru_mtu_val, mtu_size);
+ 
+ 	return regmap_bulk_write(ppe_dev->regmap, reg,
+ 				 mru_mtu_val, ARRAY_SIZE(mru_mtu_val));

@@ -1,0 +1,38 @@
+Subject: [PATCH] net: ethernet: qualcomm: ppe: untag VLAN uplink frames for
+ virtual ports
+
+The tag of a VLAN uplink is kept towards the CPU port. Virtual ports are
+backed by the same port, so a flow from a VLAN uplink to a wireless station
+can come back with the tag of the uplink still in place. Remove it before
+handing the frame to the wireless device.
+
+---
+--- a/drivers/net/ethernet/qualcomm/ppe/edma_rx.c
++++ b/drivers/net/ethernet/qualcomm/ppe/edma_rx.c
+@@ -8,6 +8,7 @@
+ 
+ #include <linux/dma-mapping.h>
+ #include <linux/etherdevice.h>
++#include <linux/if_vlan.h>
+ #include <linux/irqreturn.h>
+ #include <linux/kernel.h>
+ #include <linux/netdevice.h>
+@@ -477,6 +478,18 @@
+ 
+ 	skb->dev = dev;
+ 	skb_reset_mac_header(skb);
++	/* The tag of a VLAN uplink is kept towards the CPU port, which also
++	 * backs the virtual ports. A wireless device expects untagged frames.
++	 */
++	if (unlikely(eth_hdr(skb)->h_proto == htons(ETH_P_8021Q))) {
++		u16 tci;
++
++		if (__skb_vlan_pop(skb, &tci)) {
++			rcu_read_unlock();
++			dev_kfree_skb_any(skb);
++			return true;
++		}
++	}
+ 	/* The transmit path of a wireless device picks the TID from the DSCP
+ 	 * and the fair queue from the flow hash, both read through the network
+ 	 * header, which nothing else has set on this frame.
