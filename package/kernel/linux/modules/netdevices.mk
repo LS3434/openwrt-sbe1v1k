@@ -2171,7 +2171,7 @@ define KernelPackage/qcom-ppe
   TITLE:=Qualcomm PPE ethernet controller
   KCONFIG:= CONFIG_QCOM_PPE
   FILES:=$(LINUX_DIR)/drivers/net/ethernet/qualcomm/ppe/qcom-ppe.ko
-  AUTOLOAD:=$(call AutoProbe,qcom-ppe)
+  AUTOLOAD:=$(call AutoProbe,qcom-ppe,1)
 endef
 
 define KernelPackage/qcom-ppe/description
