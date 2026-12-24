@@ -1,0 +1,212 @@
+From: ViKing <viking.yfy@qq.com>
+Date: Thu, 24 Dec 2026 09:39:51 +0800
+Subject: [PATCH] net: ethernet: qualcomm: ppe: trap TCP control packets on
+ flow hits
+
+The flowtable excludes FIN and RST from hardware forwarding. If the
+PPE forwards them anyway, nf_flow_state_check() cannot mark the flow
+closing, and it stays in the tables until it has been idle for long
+enough.
+
+Use ingress parser patterns for FIN, SYN and RST, and enable their
+exceptions for L2 and L3 flow hits. The packet goes to the CPU, and the
+row it matched stops forwarding, so that the next packets of the tuple
+take the software path until nf_flowtable removes the flow. A SYN is
+included because it can reuse the tuple of a closing connection.
+
+From https://github.com/VIKINGYFY/immortalwrt (f8e65ff295).
+
+[Łukasz Szczur: adapted to this tree. Do not inject SYN, FIN and RST from
+ a wireless device either: they would come back as an unexpected miss,
+ which turns off uplink offload for the whole virtual port.]
+
+Signed-off-by: ViKing <viking.yfy@qq.com>
+Signed-off-by: Łukasz Szczur <lukasz2317@gmail.com>
+---
+--- a/drivers/net/ethernet/qualcomm/ppe/ppe_flow.c
++++ b/drivers/net/ethernet/qualcomm/ppe/ppe_flow.c
+@@ -18,6 +18,7 @@
+ #include <linux/etherdevice.h>
+ #include <linux/errno.h>
+ #include <linux/regmap.h>
++#include <net/tcp.h>
+ 
+ #include "ppe.h"
+ #include "ppe_config.h"
+@@ -671,6 +672,55 @@
+ 	return regmap_bulk_write(ppe_dev->regmap, reg, val, ARRAY_SIZE(val));
+ }
+ 
++/* Let nf_flowtable observe FIN/RST and a SYN reusing a closing tuple.
++ * Stop forwarding on the old row immediately: the new handshake's ACK
++ * can arrive before GC deletes the hardware entry.
++ */
++static int ppe_flow_tcp_exceptions_init(struct ppe_device *ppe_dev)
++{
++	static const u8 flags[] = { TCPHDR_FIN, TCPHDR_SYN, TCPHDR_RST };
++	struct regmap *map = ppe_dev->regmap;
++	unsigned int i;
++	int ret;
++
++	for (i = 0; i < ARRAY_SIZE(flags); i++) {
++		u32 shift = PPE_IPR_TCP_FLAGS_SHIFT(i);
++		u32 ex = PPE_EXCEPTION_TCP_FLAGS(i);
++		u32 mask, val;
++
++		/* A zero mask matches all TCP traffic. Program the pattern
++		 * before enabling its exception and preserve the other slot.
++		 */
++		mask = PPE_IPR_TCP_FLAGS_VALUE | PPE_IPR_TCP_FLAGS_MASK;
++		val = FIELD_PREP(PPE_IPR_TCP_FLAGS_VALUE, flags[i]) |
++		      FIELD_PREP(PPE_IPR_TCP_FLAGS_MASK, flags[i]);
++		ret = regmap_update_bits(map, PPE_IPR_TCP_FLAGS_ADDR(i),
++					 mask << shift, val << shift);
++		if (ret)
++			return ret;
++
++		mask = PPE_EXCEPTION_CMD_ACTION | PPE_EXCEPTION_CMD_DEACCEL;
++		val = FIELD_PREP(PPE_EXCEPTION_CMD_ACTION,
++				 PPE_ACTION_REDIRECT_TO_CPU) |
++		      PPE_EXCEPTION_CMD_DEACCEL;
++		ret = regmap_update_bits(map, PPE_EXCEPTION_CMD_ADDR(ex),
++					 mask, val);
++		if (ret)
++			return ret;
++
++		ret = regmap_set_bits(map, PPE_EXCEPTION_L2_HIT_ADDR(ex),
++				      PPE_EXCEPTION_HIT_EN);
++		if (ret)
++			return ret;
++		ret = regmap_set_bits(map, PPE_EXCEPTION_L3_HIT_ADDR(ex),
++				      PPE_EXCEPTION_HIT_EN);
++		if (ret)
++			return ret;
++	}
++
++	return 0;
++}
++
+ /**
+  * ppe_flow_hw_init - Initialize the PPE L3 flow engine
+  * @ppe_dev: PPE device
+@@ -711,7 +761,8 @@
+ 	       PPE_L3_ROUTE_CTRL_IP_MTU_DEACCEL |
+ 	       PPE_L3_ROUTE_CTRL_IP_MTU_DF_FAIL |
+ 	       PPE_L3_ROUTE_CTRL_SRC_IF_FAIL |
+-	       PPE_L3_ROUTE_CTRL_SRC_IF_DEACCEL;
++	       PPE_L3_ROUTE_CTRL_SRC_IF_DEACCEL |
++	       PPE_L3_ROUTE_CTRL_FLOW_DEACCEL_CMD;
+ 	val = FIELD_PREP(PPE_L3_ROUTE_CTRL_IP_MRU_FAIL,
+ 			 PPE_ACTION_REDIRECT_TO_CPU) |
+ 	      PPE_L3_ROUTE_CTRL_IP_MRU_DEACCEL |
+@@ -721,6 +772,8 @@
+ 	      FIELD_PREP(PPE_L3_ROUTE_CTRL_IP_MTU_DF_FAIL,
+ 			 PPE_ACTION_REDIRECT_TO_CPU) |
+ 	      FIELD_PREP(PPE_L3_ROUTE_CTRL_SRC_IF_FAIL,
++			 PPE_ACTION_REDIRECT_TO_CPU) |
++	      FIELD_PREP(PPE_L3_ROUTE_CTRL_FLOW_DEACCEL_CMD,
+ 			 PPE_ACTION_REDIRECT_TO_CPU);
+ 	ret = regmap_update_bits(ppe_dev->regmap, PPE_L3_ROUTE_CTRL_ADDR,
+ 				 mask, val);
+@@ -737,6 +790,10 @@
+ 	if (ret)
+ 		return ret;
+ 
++	ret = ppe_flow_tcp_exceptions_init(ppe_dev);
++	if (ret)
++		return ret;
++
+ 	ret = regmap_update_bits(ppe_dev->regmap, PPE_FLOW_CTRL0_ADDR,
+ 				 PPE_FLOW_CTRL0_FLOW_EN |
+ 				 PPE_FLOW_CTRL0_AGE_TIMER,
+--- a/drivers/net/ethernet/qualcomm/ppe/ppe_flowtable.c
++++ b/drivers/net/ethernet/qualcomm/ppe/ppe_flowtable.c
+@@ -2198,10 +2198,7 @@
+ 
+ 	/* Match keys outside the supported set must reject the rule,
+ 	 * not be skipped: offloading a partially matched rule as a
+-	 * plain routed flow would misforward the packets. The TCP
+-	 * flags key is a knowing exception: the hardware forwards
+-	 * FIN/RST packets instead of punting them, which only delays
+-	 * the flow teardown until the flow idles out.
++	 * plain routed flow would misforward the packets.
+ 	 */
+ 	if (rule->match.dissector->used_keys &
+ 	    ~(BIT_ULL(FLOW_DISSECTOR_KEY_META) |
+@@ -2394,6 +2391,7 @@
+ 							 TCP_FLAG_FIN) >> 16);
+ 
+ 		flow_rule_match_tcp(rule, &match);
++		/* The global flow-hit exceptions implement this exclusion. */
+ 		if (match.key->flags || match.mask->flags != flags) {
+ 			ret = -EOPNOTSUPP;
+ 			goto err_free;
+--- a/drivers/net/ethernet/qualcomm/ppe/ppe_regs.h
++++ b/drivers/net/ethernet/qualcomm/ppe/ppe_regs.h
+@@ -554,6 +554,12 @@
+ #define PPE_TPR_PKT_CNT_TBL_ENTRIES		8
+ #define PPE_TPR_PKT_CNT_TBL_INC			4
+ 
++/* Ingress parser: two TCP flag patterns per word, each with its own mask. */
++#define PPE_IPR_TCP_FLAGS_ADDR(n)		(0x1e0028 + (n) / 2 * 4)
++#define PPE_IPR_TCP_FLAGS_SHIFT(n)		(((n) % 2) * 16)
++#define PPE_IPR_TCP_FLAGS_VALUE			GENMASK(5, 0)
++#define PPE_IPR_TCP_FLAGS_MASK			GENMASK(13, 8)
++
+ /* Counters for the all packet received. */
+ #define PPE_IPR_PKT_CNT_TBL_ADDR		0x1e0080
+ #define PPE_IPR_PKT_CNT_TBL_ENTRIES		8
+@@ -606,6 +612,7 @@
+ #define PPE_L3_ROUTE_CTRL_IP_MTU_DF_FAIL	GENMASK(7, 6)
+ #define PPE_L3_ROUTE_CTRL_SRC_IF_FAIL		GENMASK(13, 12)
+ #define PPE_L3_ROUTE_CTRL_SRC_IF_DEACCEL	BIT(14)
++#define PPE_L3_ROUTE_CTRL_FLOW_DEACCEL_CMD	GENMASK(19, 18)
+ 
+ /* Host-table hash policy and route-mismatch handling. */
+ #define PPE_L3_ROUTE_CTRL_EXT_ADDR		0x200494
+@@ -613,6 +620,15 @@
+ #define PPE_L3_ROUTE_CTRL_EXT_HOST_HASH_MODE_0	GENMASK(4, 3)
+ #define PPE_L3_ROUTE_CTRL_EXT_HOST_HASH_MODE_1	GENMASK(6, 5)
+ 
++/* APPE and MPPE have separate exception enables for L2 and L3 flow hits. */
++#define PPE_EXCEPTION_TCP_FLAGS(n)		(46 + (n))
++#define PPE_EXCEPTION_CMD_ADDR(e)		(0x20081c + (e) * 4)
++#define PPE_EXCEPTION_CMD_ACTION		GENMASK(1, 0)
++#define PPE_EXCEPTION_CMD_DEACCEL		BIT(2)
++#define PPE_EXCEPTION_L2_HIT_ADDR(e)		(0x201548 + (e) * 4)
++#define PPE_EXCEPTION_L3_HIT_ADDR(e)		(0x201678 + (e) * 4)
++#define PPE_EXCEPTION_HIT_EN			BIT(0)
++
+ /* Public IP addresses used as the translated source of SNAT flows,
+  * referenced by index from the next hop entries.
+  */
+--- a/drivers/net/ethernet/qualcomm/ppe/ppe_vp.c
++++ b/drivers/net/ethernet/qualcomm/ppe/ppe_vp.c
+@@ -41,6 +41,7 @@
+ #include <linux/rtnetlink.h>
+ #include <linux/regmap.h>
+ #include <linux/skbuff.h>
++#include <linux/tcp.h>
+ 
+ #include <net/ip.h>
+ 
+@@ -274,6 +275,19 @@
+ 	key.sport = ports[0];
+ 	key.dport = ports[1];
+ 
++	/* The PPE hands SYN, FIN and RST back to the CPU. Coming back from an
++	 * injection they would look like an unexpected miss and turn off the
++	 * uplink of the whole VP, so leave them to software from the start.
++	 */
++	if (key.protocol == IPPROTO_TCP) {
++		const struct tcphdr *th;
++		struct tcphdr buf;
++
++		th = skb_header_pointer(skb, offset, sizeof(buf), &buf);
++		if (!th || th->syn || th->fin || th->rst)
++			return NF_ACCEPT;
++	}
++
+ 	rcu_read_lock();
+ 	flow = rhashtable_lookup_fast(&slot->flows, &key,
+ 				      ppe_vp_flow_params);
