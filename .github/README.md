@@ -150,9 +150,10 @@ often packets had to wait for a slower client, not lost packets.
 
 Limits:
 
-- Wi-Fi 7 clients that use several links at once stay on ordinary offload.
-- There are 8 virtual ports. An ordinary network uses one, an MLO network one
-  per band plus one.
+- Wi-Fi 7 clients that use several links at once (MLO) still get hardware NAT,
+  but the CPU passes their packets to the Wi-Fi chip. On an ordinary network,
+  Wi-Fi 7 clients should use Direct Switch like any other (not tested).
+  
 - `iw` does not see this traffic. It can show a receive rate of 6 Mbit/s and
   too few failed frames.
 
