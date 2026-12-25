@@ -1,0 +1,146 @@
+From: ViKing <viking.yfy@qq.com>
+Date: Fri, 25 Dec 2026 12:36:23 +0800
+Subject: [PATCH] wifi: ath12k: account for Direct Switch station RX
+
+Frames that Direct Switch forwards from a station never reach mac80211,
+so its receive counters stand still. Count them when the PPE returns the
+buffer. Read the length, TID and rate of the MSDU from the RX descriptor,
+and match the peer and its address, so that a stale completion cannot be
+charged to another station which reuses the peer ID.
+
+From https://github.com/VIKINGYFY/immortalwrt (810e8baf45).
+
+[Łukasz Szczur: search the pdevs of both bands of a dual-MAC chip, sync only
+ the descriptor and the Ethernet header instead of the whole buffer, and
+ count outside of the ring lock]
+
+Signed-off-by: ViKing <viking.yfy@qq.com>
+Signed-off-by: Łukasz Szczur <lukasz2317@gmail.com>
+---
+--- a/drivers/net/wireless/ath/ath12k/wifi7/ppe_ds.c
++++ b/drivers/net/wireless/ath/ath12k/wifi7/ppe_ds.c
+@@ -16,6 +16,7 @@
+ 
+ #include "../core.h"
+ #include "../debug.h"
++#include "../dp_peer.h"
+ #include "../dp_rx.h"
+ #include "../dp_tx.h"
+ #include "../hif.h"
+@@ -27,6 +28,8 @@
+ #define ATH12K_DS_RING_ENTRIES 1024
+ #define ATH12K_DS_BUFFER_COUNT 2048
+ #define ATH12K_DS_BUFFER_SIZE 2048
++/* Padding between the RX descriptor and the Ethernet header, at most. */
++#define ATH12K_DS_RX_PAD_MAX 4
+ #define ATH12K_DS_VP_COUNT 8
+ #define ATH12K_DS_VP_TABLE 0x00a44194
+ 
+@@ -365,12 +368,77 @@
+ 		atomic64_add(recycled, &ds->rx_recycled);
+ }
+ 
++/* The completion of the PPE is the only time the CPU sees an MSDU that was
++ * forwarded directly. Count it for its station while the buffer is ours, before
++ * it goes back to the refill ring. Only the descriptor and the Ethernet header
++ * are read, so do not touch the cache lines of the payload.
++ */
++static void ath12k_ds_rx_stats(struct ath12k_ds *ds, struct ath12k_dp *owner,
++			       struct sk_buff *skb)
++{
++	struct ieee80211_rx_status status = {};
++	struct hal_rx_desc_data info = { .rx_status = &status };
++	struct hal_rx_desc *desc = (void *)skb->data;
++	unsigned int desc_sz = owner->hal->hal_desc_sz;
++	unsigned int size = skb_end_pointer(skb) - skb->data;
++	unsigned int len = desc_sz + ATH12K_DS_RX_PAD_MAX + ETH_HLEN;
++	dma_addr_t paddr = ATH12K_SKB_RXCB(skb)->paddr;
++	struct ath12k_dp_link_peer *peer = NULL;
++	struct ath12k_pdev_dp *pdev = NULL;
++	struct ieee80211_sta *sta;
++	unsigned int offset;
++	const u8 *sa;
++	u16 peer_id;
++	int i;
++
++	if (size < len)
++		return;
++
++	dma_sync_single_for_cpu(owner->dev, paddr, len, DMA_BIDIRECTIONAL);
++	ath12k_dp_extract_rx_desc_data(owner->hal, &info, desc, desc);
++	offset = desc_sz + info.l3_pad_bytes;
++	if (!info.msdu_done || info.err_bitmap || info.msdu_len < ETH_HLEN ||
++	    offset + ETH_HLEN > len || offset + info.msdu_len > size)
++		goto out;
++
++	/* MPDU_START is not repeated for the later MSDUs of an A-MSDU, so take
++	 * the peer from MSDU_END. Compare the source address too: the peer ID
++	 * can belong to another station by now.
++	 */
++	peer_id = le16_to_cpu(desc->u.qcn9274_compact.msdu_end.sa_sw_peer_id);
++	sa = skb->data + offset + ETH_ALEN;
++
++	/* A chip which serves two bands has one pdev for each of them. */
++	for (i = 0; i < ds->dp->ab->num_radios; i++) {
++		pdev = ath12k_dp_to_pdev_dp(ds->dp, i);
++		if (!pdev)
++			continue;
++		peer = ath12k_dp_link_peer_find_by_peerid(pdev, peer_id);
++		if (peer && peer->hw_link_id == pdev->hw_link_id &&
++		    ether_addr_equal_unaligned(peer->addr, sa))
++			break;
++		peer = NULL;
++	}
++	if (!peer || peer->mlo || !READ_ONCE(peer->is_authorized))
++		goto out;
++
++	sta = READ_ONCE(peer->sta);
++	if (!sta)
++		goto out;
++
++	ath12k_dp_rx_h_ppdu(pdev, &info);
++	ieee80211_sta_rx_offload(sta, &status, info.msdu_len, info.tid);
++out:
++	dma_sync_single_for_device(owner->dev, paddr, len, DMA_BIDIRECTIONAL);
++}
++
+ static void ath12k_ds_release(void *priv, const u64 *cookies, unsigned int count)
+ {
+ 	struct ath12k_ds *ds = priv;
+-	struct ath12k_rx_desc_info *rx;
++	struct ath12k_rx_desc_info *rx, *tmp;
+ 	struct ath12k_dp *owner;
+ 	unsigned long flags;
++	LIST_HEAD(returned);
+ 	unsigned int i;
+ 
+ 	spin_lock_irqsave(&ds->rx_lock, flags);
+@@ -385,9 +453,27 @@
+ 			continue;
+ 		}
+ 		rx->ds_pending = true;
+-		list_add_tail(&rx->list, &ds->pending_rx[owner->ab->device_id]);
++		list_add_tail(&rx->list, &returned);
+ 	}
+ 	spin_unlock_irqrestore(&ds->rx_lock, flags);
++
++	/* Nobody else can reach these buffers until they are on a pending list,
++	 * so count them without the lock and with interrupts enabled.
++	 */
++	rcu_read_lock();
++	local_bh_disable();
++	list_for_each_entry(rx, &returned, list) {
++		owner = ds->dp->ab->ag->dp_hw_grp.dp[rx->device_id];
++		if (likely(owner))
++			ath12k_ds_rx_stats(ds, owner, rx->skb);
++	}
++	local_bh_enable();
++	rcu_read_unlock();
++
++	spin_lock_irqsave(&ds->rx_lock, flags);
++	list_for_each_entry_safe(rx, tmp, &returned, list)
++		list_move_tail(&rx->list, &ds->pending_rx[rx->device_id]);
++	spin_unlock_irqrestore(&ds->rx_lock, flags);
+ 	ath12k_ds_flush_rx(ds);
+ 	if (READ_ONCE(ds->faulted))
+ 		ath12k_ds_fault(ds);
