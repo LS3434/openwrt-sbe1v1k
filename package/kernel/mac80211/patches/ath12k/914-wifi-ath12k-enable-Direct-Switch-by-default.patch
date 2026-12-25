@@ -1,0 +1,56 @@
+Subject: [PATCH] wifi: ath12k: enable Direct Switch by default
+
+Direct Switch was off after every boot while it was being tested on
+IPQ9574. It has been tested there on 5 and 6 GHz, on both together, on a
+multi-link AP and over PPPoE with a VLAN tag. Use it on all bands by
+default, as was the case before the ppe_ds_band parameter was added.
+
+2.4 GHz has been tested with an ordinary AP, at 228 Mbit/s.
+
+Write 0 to ppe_ds_band to turn Direct Switch off.
+
+Assisted-by: Claude:claude-opus-5-6
+
+---
+--- a/drivers/net/wireless/ath/ath12k/wifi7/ppe_ds.c
++++ b/drivers/net/wireless/ath/ath12k/wifi7/ppe_ds.c
+@@ -30,8 +30,8 @@
+ #define ATH12K_DS_VP_COUNT 8
+ #define ATH12K_DS_VP_TABLE 0x00a44194
+ 
+-/* Experimental: the bands whose radios may use Direct Switch. It is read
+- * when a station is authorized, so a reboot always starts with it disabled.
++/* The bands whose radios use Direct Switch. It is read when a station is
++ * authorized, so a change applies to stations which connect afterwards.
+  */
+ static const struct {
+ 	const char *name;
+@@ -42,7 +42,9 @@
+ 	{ "6", NL80211_BAND_6GHZ },
+ };
+ 
+-static unsigned int ppe_ds_band;
++static unsigned int ppe_ds_band = BIT(NL80211_BAND_2GHZ) |
++				  BIT(NL80211_BAND_5GHZ) |
++				  BIT(NL80211_BAND_6GHZ);
+ 
+ /* Accepts 0, all, or a comma separated list of 2, 5 and 6. */
+ static int ath12k_ds_set_band(const char *val, const struct kernel_param *kp)
+@@ -94,7 +96,7 @@
+ };
+ module_param_cb(ppe_ds_band, &ath12k_ds_band_ops, &ppe_ds_band, 0644);
+ MODULE_PARM_DESC(ppe_ds_band,
+-		 "Bands using PPE Direct Switch: 0 (off), all, or a list of 2, 5 and 6");
++		 "Bands using PPE Direct Switch: 0 (off), all, or a list of 2, 5 and 6 (default all)");
+ 
+ struct ath12k_ds_buffer {
+ 	struct list_head list;
+@@ -1191,7 +1193,7 @@
+ 		ds->debugfs = debugfs_create_file("direct_switch", 0600,
+ 						 dp->ab->debugfs_soc, ds,
+ 						 &ath12k_ds_stats_fops);
+-	ath12k_info(dp->ab, "native PPE Direct Switch rings registered (off, see ppe_ds_band)\n");
++	ath12k_info(dp->ab, "native PPE Direct Switch rings registered\n");
+ 	return 0;
+ 
+ fail:
