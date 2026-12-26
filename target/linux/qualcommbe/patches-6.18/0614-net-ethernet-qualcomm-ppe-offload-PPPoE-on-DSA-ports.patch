@@ -1,0 +1,119 @@
+From: =?UTF-8?q?=C5=81ukasz=20Szczur?= <lukasz2317@gmail.com>
+Subject: [PATCH] net: ethernet: qualcomm: ppe: offload PPPoE on DSA ports
+
+A PPPoE session was only offloaded on a port of the PPE itself. On the
+Cudy WR11000 the WAN port is a port of the QCA8386 switch, so flows of a
+PPPoE WAN were declined.
+
+With a single 802.1Q tag from tag_8021q, a session on a switch port looks
+to the PPE like a session on a VLAN of the conduit's port, which is already
+supported. Use the VID of the DSA tag for it, and the MAC address of the
+switch port. Keep the tag towards the CPU port, as the tagger needs it for
+LCP and for all frames which are not offloaded.
+
+For the ingress direction only the L3 interface of the session is set up.
+Taking the one of the DSA VLAN as well would leak a MAC address reference.
+
+Still declined: PPPoE on a VLAN of a switch port (wan.35), which has two
+tags, switches with a service tag, and VLAN filtering.
+
+Compile tested only.
+
+Assisted-by: Claude:claude-opus-5-6
+---
+--- a/drivers/net/ethernet/qualcomm/ppe/ppe_flowtable.c
++++ b/drivers/net/ethernet/qualcomm/ppe/ppe_flowtable.c
+@@ -637,8 +637,11 @@
+ 	int vlan_mtu;
+ 	int port;
+ 	int vid;
++	bool dsa;
+ };
+ 
++static int ppe_ft_dsa_port(struct net_device *dev, int vid,
++			   struct dsa_port **dpp);
+ static int ppe_ft_vlan_get(struct ppe_flowtable *ft, int port, int vid,
+ 			   int svid, int mtu, bool keep_tag);
+ static void ppe_ft_vlan_put(struct ppe_flowtable *ft, int index);
+@@ -685,6 +688,33 @@
+ 			topo->vid = path->encap.id;
+ 			topo->vlan_mtu = path->dev->mtu;
+ 			break;
++		case DEV_PATH_DSA: {
++			struct net_device *user = (struct net_device *)path->dev;
++			struct dsa_port *dp;
++
++			/* The internal tag of the switch port takes the place
++			 * of a VLAN on a directly attached port. A customer
++			 * VLAN below the session would be a second tag.
++			 */
++			if (topo->dsa || topo->vid >= 0) {
++				ret = -EOPNOTSUPP;
++				goto out_unlock;
++			}
++			ret = ppe_ft_dsa_port(user, -1, &dp);
++			if (ret < 0)
++				goto out_unlock;
++			if (dsa_port_is_vlan_filtering(dp) ||
++			    dsa_tag_8021q_proto(dp->ds) != htons(ETH_P_8021Q)) {
++				ret = -EOPNOTSUPP;
++				goto out_unlock;
++			}
++			topo->vid = ret;
++			topo->vlan_mtu = user->mtu;
++			topo->dsa = true;
++			ether_addr_copy(topo->local, user->dev_addr);
++			ret = 0;
++			break;
++		}
+ 		case DEV_PATH_ETHERNET: {
+ 			struct edma_port_priv *port_priv;
+ 
+@@ -694,7 +724,11 @@
+ 			}
+ 			port_priv = netdev_priv(path->dev);
+ 			topo->port = port_priv->ppe_port->port_id;
+-			ether_addr_copy(topo->local, path->dev->dev_addr);
++			/* The session runs on the switch port, not on the
++			 * conduit, whose address can differ.
++			 */
++			if (!topo->dsa)
++				ether_addr_copy(topo->local, path->dev->dev_addr);
+ 			break;
+ 		}
+ 		default:
+@@ -836,7 +870,7 @@
+ 	mutex_lock(&ft->lock);
+ 	if (topo.vid >= 0) {
+ 		vlan = ppe_ft_vlan_get(ft, topo.port, topo.vid, -1, topo.vlan_mtu,
+-				       false);
++				       topo.dsa);
+ 		if (vlan < 0) {
+ 			ret = vlan;
+ 			goto out_unlock;
+@@ -2840,7 +2874,12 @@
+ 		}
+ 	}
+ 
+-	if (data.ingress_dsa) {
++	if (data.ingress_dsa && data.ingress_pppoe_sid >= 0) {
++		/* The session has its own L3 interface, see below. */
++		ret = ppe_port_l3_if_set(ft->ppe_dev, iport, -1);
++		if (ret)
++			goto err_vlan;
++	} else if (data.ingress_dsa) {
+ 		/* Always the L3 interface of the DSA VLAN, never the one of the
+ 		 * conduit's port: a LAN bridge and a standalone WAN port can
+ 		 * share the conduit, and each has its own router MAC.
+@@ -2891,8 +2930,9 @@
+ 		int l3_if;
+ 
+ 		reject_reason = PPE_FT_REJECT_PPPOE;
+-		if (iport < 0 || data.ingress_dsa || flow->ivp >= 0 ||
+-		    data.pppoe_sid >= 0) {
++		if (iport < 0 || flow->ivp >= 0 || data.pppoe_sid >= 0 ||
++		    (data.ingress_dsa &&
++		     (data.ingress_vlan_aware || data.ingress_svid >= 0))) {
+ 			ret = -EOPNOTSUPP;
+ 			goto err_vlan;
+ 		}
