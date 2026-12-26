@@ -22,6 +22,10 @@
  * Note: the NSS clock controller and the PHY package share this indirect MDIO
  * window, so the page register must never be cached - see qca8386_set_page().
  *
+ * With "qca,wan-ethernet" in the device tree, one user port is taken out of
+ * DSA and passed through to the second SoC link behind switch port 5, see
+ * "Separate WAN link" below.
+ *
  * Copyright (c) 2015, 2019, The Linux Foundation. All rights reserved.
  * Copyright (c) 2016 John Crispin <john@phrozen.org>
  * Copyright (c) 2026 Luca C <clubdog123@gmail.com>
@@ -66,6 +70,8 @@
 /* The switch core itself has seven ports; 5 and 6 are not DSA ports here. */
 #define QCA8386_CORE_PORTS			7
 #define QCA8386_CPU_PORT			0
+/* Switch port behind the second SerDes (UNIPHY0), see qca8386_wan_setup() */
+#define QCA8386_WAN_UPLINK_PORT			5
 
 /* ---- Switch-core registers (QCA8337/isisc-family) ---------------------- */
 
@@ -228,6 +234,11 @@ static const char * const qca8386_clk_names[QCA8386_NUM_CLKS] = {
 	"mac4_tx", "mac4_rx", "mac4_gephy_tx", "mac4_gephy_rx",
 };
 
+/* The same for port 5, only used with a separate WAN link */
+static const char * const qca8386_wan_clk_names[QCA8386_CLKS_PER_PORT] = {
+	"mac5_tx", "mac5_rx", "mac5_tx_srds0", "mac5_rx_srds0",
+};
+
 /* Datapath clock rates, from the vendor's UQXGMII_SPEED_*_CLK defines. */
 #define QCA8386_CLK_RATE_2500M	312500000UL
 #define QCA8386_CLK_RATE_1000M	125000000UL
@@ -344,6 +355,15 @@ struct qca8386_priv {
 	bool sc_have0;
 	unsigned int sc_t0;
 	char sc_state[256];
+	/* Separate WAN link, see qca8386_wan_setup(). wan_np is the SoC MAC
+	 * behind port 5, NULL without one. The rest is protected by the RTNL.
+	 */
+	struct device_node *wan_np;
+	u32 wan_port;
+	struct clk_bulk_data wan_clks[QCA8386_CLKS_PER_PORT];
+	struct notifier_block wan_nb;
+	bool wan_clk_set, wan_up;
+	int wan_speed;
 	struct dentry *dbg_dir;
 	u8 switch_id;
 	u8 switch_revision;
@@ -989,6 +1009,248 @@ static int qca8386_tag_8021q_vlan_del(struct dsa_switch *ds, int port, u16 vid)
 	return ret;
 }
 
+/* ---- Separate WAN link ---------------------------------------------------
+ *
+ * Boards like the Cudy WR11000 have a second 2.5G link between the switch
+ * (port 5, SerDes UNIPHY0) and the SoC. With "qca,wan-ethernet" pointing to
+ * the SoC MAC on that link, the user port "qca,wan-port" is not a DSA port.
+ * The switch passes every frame between it and port 5 unchanged, without a
+ * tag of its own, so for the SoC this MAC is a plain WAN port:
+ *
+ *	wan jack - PHY - switch port 1 <-> switch port 5 - SoC MAC
+ *
+ * The two ports are members of each other only, look up no VLAN and do not
+ * learn. The SoC MAC owns the PHY of the jack ("phy-handle"), so link state
+ * and ethtool work as usual. The link to the SoC always runs at 2.5G. The
+ * switch buffers for slower speeds and sends pause frames to the SoC. This
+ * driver follows the SoC MAC's netdevice to set the MAC of the jack.
+ */
+
+/* Default VID of both ports: not used by tag_8021q for one switch, and not
+ * QCA8386_PORT_VID_DEF, to keep their lookups apart from the DSA ports.
+ */
+#define QCA8386_WAN_VID				4094
+
+static u32 qca8386_wan_ports(struct qca8386_priv *priv)
+{
+	return priv->wan_np ? BIT(priv->wan_port) | BIT(QCA8386_WAN_UPLINK_PORT) : 0;
+}
+
+static bool qca8386_is_wan_port(struct qca8386_priv *priv, int port)
+{
+	return qca8386_wan_ports(priv) & BIT(port);
+}
+
+static int qca8386_wan_port_setup(struct qca8386_priv *priv, int port, int peer)
+{
+	int ret;
+
+	qca8386_port_set_status(priv, port, 0);
+
+	ret = qca8386_rmw(priv, QCA8386_REG_PORT_HDR_CTRL(port),
+			  QCA8386_PORT_HDR_CTRL_RX_MASK | QCA8386_PORT_HDR_CTRL_TX_MASK, 0);
+	ret = ret ?: qca8386_rmw(priv, QCA8386_EGRESS_VLAN(port),
+				 QCA8386_EGREES_VLAN_PORT_MASK(port),
+				 QCA8386_EGREES_VLAN_PORT(port, QCA8386_WAN_VID));
+	ret = ret ?: qca8386_write(priv, QCA8386_REG_PORT_VLAN_CTRL0(port),
+				   QCA8386_PORT_VLAN_CVID(QCA8386_WAN_VID) |
+				   QCA8386_PORT_VLAN_SVID(QCA8386_WAN_VID));
+	/* Edge port with TLS, as qca8386_qinq_on() sets the user ports: VLAN
+	 * tags from the provider stay part of the frame.
+	 */
+	ret = ret ?: qca8386_rmw(priv, QCA8386_REG_PORT_VLAN_CTRL1(port),
+				 QCA8386_PORT_VLAN_CTRL1_COREP_EN |
+				 QCA8386_PORT_VLAN_CTRL1_TLS_EN |
+				 QCA8386_PORT_VLAN_CTRL1_PROP_EN,
+				 QCA8386_PORT_VLAN_CTRL1_TLS_EN);
+	ret = ret ?: qca8386_rmw(priv, QCA8386_PORT_LOOKUP_CTRL(port),
+				 QCA8386_PORT_LOOKUP_MEMBER |
+				 QCA8386_PORT_LOOKUP_VLAN_MODE_MASK |
+				 QCA8386_PORT_LOOKUP_STATE_MASK |
+				 QCA8386_PORT_LOOKUP_LEARN,
+				 BIT(peer) | QCA8386_PORT_LOOKUP_VLAN_MODE_NONE |
+				 QCA8386_PORT_LOOKUP_STATE_FORWARD);
+
+	return ret;
+}
+
+static int qca8386_wan_setup(struct qca8386_priv *priv)
+{
+	int ret;
+
+	if (!priv->wan_np)
+		return 0;
+
+	if (!dsa_is_unused_port(priv->ds, priv->wan_port)) {
+		dev_err(priv->dev, "port %u has its own SoC link and must not be a DSA port\n",
+			priv->wan_port);
+		return -EINVAL;
+	}
+
+	ret = qca8386_wan_port_setup(priv, priv->wan_port, QCA8386_WAN_UPLINK_PORT);
+	ret = ret ?: qca8386_wan_port_setup(priv, QCA8386_WAN_UPLINK_PORT, priv->wan_port);
+	ret = ret ?: clk_bulk_prepare_enable(QCA8386_CLKS_PER_PORT, priv->wan_clks);
+	if (ret)
+		return ret;
+
+	dev_info(priv->dev, "port %u has its own SoC link (%pOF) through port %d\n",
+		 priv->wan_port, priv->wan_np, QCA8386_WAN_UPLINK_PORT);
+
+	return 0;
+}
+
+static void qca8386_wan_teardown(struct qca8386_priv *priv)
+{
+	if (priv->wan_np)
+		clk_bulk_disable_unprepare(QCA8386_CLKS_PER_PORT, priv->wan_clks);
+}
+
+/* The clocks of port 5 can only move to UNIPHY0 when it is running, so this
+ * waits until the SoC MAC has a link: its PHY is attached by then, and the
+ * QCA8084 package init has brought UNIPHY0 up.
+ */
+static int qca8386_wan_uplink_clk_set(struct qca8386_priv *priv)
+{
+	struct clk_bulk_data *clks = priv->wan_clks;
+	int i, ret;
+
+	if (priv->wan_clk_set)
+		return 0;
+
+	for (i = 0; i < 2; i++) {
+		/* The SerDes side can also be clocked from port 4, for the
+		 * mode in which PHY 4 bypasses the switch. Use port 5.
+		 */
+		ret = clk_set_parent(clk_get_parent(clks[i + 2].clk),
+				     clk_get_parent(clks[i].clk));
+		ret = ret ?: clk_set_rate(clks[i].clk, QCA8386_CLK_RATE_2500M);
+		if (ret) {
+			dev_err(priv->dev, "port %d: setting clock %s failed: %d\n",
+				QCA8386_WAN_UPLINK_PORT, clks[i].id, ret);
+			return ret;
+		}
+	}
+	priv->wan_clk_set = true;
+
+	return 0;
+}
+
+/* Follow the link of the jack, as the SoC MAC's netdevice reports it. */
+static void qca8386_wan_link_sync(struct qca8386_priv *priv, struct net_device *dev)
+{
+	struct phy_device *phydev = dev->phydev;
+	bool tx_pause = false, rx_pause = false;
+	int speed = 0, duplex = 0;
+	bool up = false;
+	u32 reg;
+
+	ASSERT_RTNL();
+
+	if (phydev && netif_running(dev) && netif_carrier_ok(dev)) {
+		mutex_lock(&phydev->lock);
+		up = phydev->link;
+		speed = phydev->speed;
+		duplex = phydev->duplex;
+		if (duplex == DUPLEX_FULL)
+			phy_get_pause(phydev, &tx_pause, &rx_pause);
+		mutex_unlock(&phydev->lock);
+	}
+
+	if (!up || qca8386_wan_uplink_clk_set(priv)) {
+		qca8386_port_set_status(priv, priv->wan_port, 0);
+		qca8386_port_set_status(priv, QCA8386_WAN_UPLINK_PORT, 0);
+		priv->wan_up = false;
+		return;
+	}
+
+	switch (speed) {
+	case SPEED_2500:
+	case SPEED_1000:
+		reg = QCA8386_PORT_STATUS_SPEED_1000;
+		break;
+	case SPEED_100:
+		reg = QCA8386_PORT_STATUS_SPEED_100;
+		break;
+	default:
+		reg = QCA8386_PORT_STATUS_SPEED_10;
+		break;
+	}
+	if (duplex == DUPLEX_FULL)
+		reg |= QCA8386_PORT_STATUS_DUPLEX;
+	if (tx_pause)
+		reg |= QCA8386_PORT_STATUS_TXFLOW;
+	if (rx_pause)
+		reg |= QCA8386_PORT_STATUS_RXFLOW;
+
+	/* Stop the MAC while its clocks change */
+	qca8386_port_set_status(priv, priv->wan_port, 0);
+	qca8386_port_clk_rate_set(priv, priv->wan_port, speed);
+	qca8386_write(priv, QCA8386_REG_PORT_STATUS(priv->wan_port),
+		      reg | QCA8386_PORT_STATUS_TXMAC | QCA8386_PORT_STATUS_RXMAC);
+
+	/* Fixed 2.5G link with flow control, as on the CPU port */
+	qca8386_write(priv, QCA8386_REG_PORT_STATUS(QCA8386_WAN_UPLINK_PORT),
+		      QCA8386_PORT_STATUS_SPEED_2500 | QCA8386_PORT_STATUS_DUPLEX |
+		      QCA8386_PORT_STATUS_TXFLOW | QCA8386_PORT_STATUS_RXFLOW |
+		      QCA8386_PORT_STATUS_TXMAC | QCA8386_PORT_STATUS_RXMAC);
+	priv->wan_up = true;
+	priv->wan_speed = speed;
+}
+
+static int qca8386_wan_event(struct notifier_block *nb, unsigned long event, void *ptr)
+{
+	struct qca8386_priv *priv = container_of(nb, struct qca8386_priv, wan_nb);
+	struct net_device *dev = netdev_notifier_info_to_dev(ptr);
+
+	if (dev->dev.of_node != priv->wan_np)
+		return NOTIFY_DONE;
+
+	switch (event) {
+	case NETDEV_UP:
+	case NETDEV_CHANGE:
+	case NETDEV_DOWN:
+		qca8386_wan_link_sync(priv, dev);
+		break;
+	}
+
+	return NOTIFY_DONE;
+}
+
+static void qca8386_wan_np_put(void *np)
+{
+	of_node_put(np);
+}
+
+static int qca8386_wan_probe(struct qca8386_priv *priv)
+{
+	struct device_node *np;
+	int i, ret;
+
+	np = of_parse_phandle(priv->dev->of_node, "qca,wan-ethernet", 0);
+	if (!np)
+		return 0;
+
+	ret = devm_add_action_or_reset(priv->dev, qca8386_wan_np_put, np);
+	if (ret)
+		return ret;
+
+	ret = of_property_read_u32(priv->dev->of_node, "qca,wan-port", &priv->wan_port);
+	if (ret || priv->wan_port == QCA8386_CPU_PORT ||
+	    priv->wan_port >= QCA8386_NUM_PORTS)
+		return dev_err_probe(priv->dev, -EINVAL, "missing or invalid qca,wan-port\n");
+
+	for (i = 0; i < QCA8386_CLKS_PER_PORT; i++)
+		priv->wan_clks[i].id = qca8386_wan_clk_names[i];
+
+	ret = devm_clk_bulk_get(priv->dev, QCA8386_CLKS_PER_PORT, priv->wan_clks);
+	if (ret)
+		return dev_err_probe(priv->dev, ret, "failed to get the port 5 clocks\n");
+
+	priv->wan_np = np;
+
+	return 0;
+}
+
 /* ---- DSA / phylink ops ------------------------------------------------- */
 
 static enum dsa_tag_protocol
@@ -1421,6 +1683,7 @@ static int qca8386_tag_8021q_enable(struct qca8386_priv *priv)
 	ports = 0;
 	dsa_switch_for_each_available_port(dp, ds)
 		ports |= BIT(dp->index);
+	ports |= qca8386_wan_ports(priv);
 
 	val = priv->fw_ctrl1_qca;
 	val &= ~(QCA8386_FW_CTRL1_BC_DP_MASK | QCA8386_FW_CTRL1_MC_DP_MASK |
@@ -1535,7 +1798,7 @@ static int qca8386_setup(struct dsa_switch *ds)
 {
 	struct qca8386_priv *priv = ds->priv;
 	struct dsa_port *dp;
-	u32 val;
+	u32 val, flood;
 	int ret, i;
 
 	/* Everything below this point is a write into the switch core, and the
@@ -1593,13 +1856,16 @@ static int qca8386_setup(struct dsa_switch *ds)
 	dsa_switch_for_each_user_port(dp, ds)
 		qca8386_port_set_status(priv, dp->index, 0);
 
-	/* Ports 5 and 6 of the switch core are not used on this board (the
-	 * second SoC uplink, behind port 5, is not brought up). Out of reset
+	/* Port 6 of the switch core is not used, and port 5 (the second SoC
+	 * uplink) only with a separate WAN link. Out of reset
 	 * port 5 is in forwarding state with learning on and every other port
-	 * in its member mask. Take both out of the fabric: no members, STP
+	 * in its member mask. Take them out of the fabric: no members, STP
 	 * state disabled, no learning, MAC off.
 	 */
 	for (i = QCA8386_NUM_PORTS; i < QCA8386_CORE_PORTS; i++) {
+		if (qca8386_is_wan_port(priv, i))
+			continue;
+
 		ret = qca8386_rmw(priv, QCA8386_PORT_LOOKUP_CTRL(i),
 				  QCA8386_PORT_LOOKUP_MEMBER |
 				  QCA8386_PORT_LOOKUP_STATE_MASK |
@@ -1611,12 +1877,15 @@ static int qca8386_setup(struct dsa_switch *ds)
 		qca8386_port_set_status(priv, i, 0);
 	}
 
-	/* Flood unknown unicast/multicast/broadcast/IGMP to the CPU port. */
+	/* Flood unknown unicast/multicast/broadcast/IGMP to the CPU port, and
+	 * between the two ports of a separate WAN link.
+	 */
+	flood = dsa_cpu_ports(ds) | qca8386_wan_ports(priv);
 	ret = qca8386_write(priv, QCA8386_REG_GLOBAL_FW_CTRL1,
-			    FIELD_PREP(QCA8386_FW_CTRL1_IGMP_DP_MASK, dsa_cpu_ports(ds)) |
-			    FIELD_PREP(QCA8386_FW_CTRL1_BC_DP_MASK, dsa_cpu_ports(ds)) |
-			    FIELD_PREP(QCA8386_FW_CTRL1_MC_DP_MASK, dsa_cpu_ports(ds)) |
-			    FIELD_PREP(QCA8386_FW_CTRL1_UC_DP_MASK, dsa_cpu_ports(ds)));
+			    FIELD_PREP(QCA8386_FW_CTRL1_IGMP_DP_MASK, flood) |
+			    FIELD_PREP(QCA8386_FW_CTRL1_BC_DP_MASK, flood) |
+			    FIELD_PREP(QCA8386_FW_CTRL1_MC_DP_MASK, flood) |
+			    FIELD_PREP(QCA8386_FW_CTRL1_UC_DP_MASK, flood));
 	if (ret)
 		goto err_clk_disable;
 
@@ -1650,6 +1919,10 @@ static int qca8386_setup(struct dsa_switch *ds)
 			goto err_clk_disable;
 	}
 
+	ret = qca8386_wan_setup(priv);
+	if (ret)
+		goto err_clk_disable;
+
 	/* MIB counters for ethtool -S, kept across CPU reads. Diagnostic
 	 * only: a failure here does not stop the switch.
 	 */
@@ -1667,7 +1940,7 @@ static int qca8386_setup(struct dsa_switch *ds)
 	 */
 	ret = qca8386_read(priv, QCA8386_REG_GLOBAL_FW_CTRL0, &val);
 	if (ret)
-		goto err_clk_disable;
+		goto err_wan;
 
 	dev_info(priv->dev,
 		 "qca8386 setup complete (CPU port + %d user ports), FW_CTRL0=0x%08x\n",
@@ -1679,6 +1952,8 @@ static int qca8386_setup(struct dsa_switch *ds)
 
 	return 0;
 
+err_wan:
+	qca8386_wan_teardown(priv);
 err_clk_disable:
 	clk_bulk_disable_unprepare(QCA8386_NUM_CLKS, priv->clks);
 
@@ -1914,6 +2189,10 @@ static int qca8386_port_enable(struct dsa_switch *ds, int port,
 
 static void qca8386_port_disable(struct dsa_switch *ds, int port)
 {
+	/* DSA disables every port it does not use */
+	if (qca8386_is_wan_port(ds->priv, port))
+		return;
+
 	qca8386_port_set_status(ds->priv, port, 0);
 }
 
@@ -1925,6 +2204,9 @@ static void qca8386_port_stp_state_set(struct dsa_switch *ds, int port, u8 state
 {
 	struct qca8386_priv *priv = ds->priv;
 	u32 stp_state;
+
+	if (qca8386_is_wan_port(priv, port))
+		return;
 
 	switch (state) {
 	case BR_STATE_DISABLED:
@@ -1959,6 +2241,7 @@ static void qca8386_teardown(struct dsa_switch *ds)
 		rtnl_unlock();
 	}
 
+	qca8386_wan_teardown(priv);
 	clk_bulk_disable_unprepare(QCA8386_NUM_CLKS, priv->clks);
 }
 
@@ -2053,6 +2336,14 @@ static int qca8386_dbg_ports_show(struct seq_file *s, void *unused)
 		   "off (QCA tagger)");
 	seq_printf(s, "qinq_selfcheck %s\n", priv->sc_state[0] ? priv->sc_state :
 		   (READ_ONCE(qca8386_qinq_selfcheck) ? "not run yet" : "off (qinq_selfcheck=0)"));
+	if (!priv->wan_np)
+		seq_puts(s, "wan_link shared with the CPU port\n");
+	else if (READ_ONCE(priv->wan_up))
+		seq_printf(s, "wan_link port %u through port %d, up at %d Mbit/s\n",
+			   priv->wan_port, QCA8386_WAN_UPLINK_PORT, READ_ONCE(priv->wan_speed));
+	else
+		seq_printf(s, "wan_link port %u through port %d, down\n",
+			   priv->wan_port, QCA8386_WAN_UPLINK_PORT);
 	seq_puts(s, "port status     hdr_ctrl   vlan_ctrl0 vlan_ctrl1 lookup\n");
 	for (i = 0; i < QCA8386_CORE_PORTS; i++) {
 		ret = qca8386_read(priv, QCA8386_REG_PORT_STATUS(i), &st);
@@ -2270,6 +2561,11 @@ static void qca8386_qinq_selfcheck_step(struct qca8386_priv *priv, unsigned int 
 
 	if (!READ_ONCE(qca8386_qinq_selfcheck))
 		return;
+
+	if (priv->wan_np) {
+		snprintf(priv->sc_state, sizeof(priv->sc_state), "not needed, separate WAN link");
+		return;
+	}
 
 	ret = qca8386_selfcheck_read(priv, &s);
 	if (ret) {
@@ -2509,6 +2805,10 @@ static int qca8386_sw_probe(struct mdio_device *mdiodev)
 		return dev_err_probe(priv->dev, ret,
 				     "failed to get port datapath clocks\n");
 
+	ret = qca8386_wan_probe(priv);
+	if (ret)
+		return ret;
+
 	/* The QCA8386 package reset (tlmm gpio24) is driven by the nsscc node
 	 * (qcom,qca8084-nsscc), which owns it exclusively and pulses it in its
 	 * own probe. We must NOT request it here as well - the second
@@ -2558,6 +2858,15 @@ static int qca8386_sw_probe(struct mdio_device *mdiodev)
 	if (register_netdevice_notifier(&priv->conduit_nb))
 		priv->conduit_nb.notifier_call = NULL;
 
+	if (priv->wan_np) {
+		/* Reports a netdevice that is already up, too */
+		priv->wan_nb.notifier_call = qca8386_wan_event;
+		if (register_netdevice_notifier(&priv->wan_nb)) {
+			priv->wan_nb.notifier_call = NULL;
+			dev_err(priv->dev, "cannot follow the WAN link, it stays down\n");
+		}
+	}
+
 	return 0;
 }
 
@@ -2569,6 +2878,8 @@ static void qca8386_sw_remove(struct mdio_device *mdiodev)
 	if (!priv)
 		return;
 
+	if (priv->wan_nb.notifier_call)
+		unregister_netdevice_notifier(&priv->wan_nb);
 	if (priv->conduit_nb.notifier_call)
 		unregister_netdevice_notifier(&priv->conduit_nb);
 	cancel_delayed_work_sync(&priv->cpu_rx_work);
@@ -2580,6 +2891,8 @@ static void qca8386_sw_remove(struct mdio_device *mdiodev)
 
 	for (i = 0; i < QCA8386_NUM_PORTS; i++)
 		qca8386_port_set_status(priv, i, 0);
+	if (priv->wan_np)
+		qca8386_port_set_status(priv, QCA8386_WAN_UPLINK_PORT, 0);
 
 	dsa_unregister_switch(priv->ds);
 }
