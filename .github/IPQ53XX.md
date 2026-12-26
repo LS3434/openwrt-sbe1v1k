@@ -37,25 +37,46 @@ What differs here:
   ones in r33bnet's tree.
 - **Board data:** this ath12k picks it by `qcom,calibration-variant`, so the two
   board files got additional names. The data is unchanged.
-- **Switch tag:** the switch uses the plain 2-byte Atheros header. r33bnet's
-  4-byte one needs PPE virtual ports with the numbers that the Wi-Fi offload
-  uses here. With the plain header, all received Ethernet traffic arrives on
-  one CPU core, so expect routing to be slower than in his tree.
+- **Switch driver:** the QCA8386 driver is now Jun-Hyuk Kim's version from his
+  Xiaomi BE6500 tree. It marks frames with ordinary VLAN tags, which the PPE can
+  read. r33bnet's fix for the clock of the CPU port is kept.
 - **0606** no longer lets the kernel switch the clock output off on boards that
   do not use it.
 - **0607** goes back to an older SPI-NAND page sequence. It also changes the
   driver for the GL-BE6500, which has the same kind of flash.
 
-### What is missing for hardware offload
+### Hardware offload
 
-The PPE cannot offload traffic to or from the switch ports yet. It handles
-switches that mark frames with ordinary VLAN tags (`tag_8021q`), like the
-Realtek switch in the GL.iNet routers. The QCA8386 driver only knows the
-Atheros header. Next steps:
+The code for wired NAT is in, but **it has never run**. On the WR11000, LAN and
+WAN are ports of the same switch, on one 2.5 Gbit/s port of the SoC. That needed:
 
-1. Boot it and check Ethernet, Wi-Fi and installing.
-2. Add `tag_8021q` to the QCA8386 driver.
-3. Try hardware NAT, then PPPoE and Direct Switch.
+- **VLAN tags from the switch** (`tag_8021q`), set in the device tree.
+- **0613:** LAN and WAN each get their own interface and MAC address in the PPE.
+  Before, both used the one of the shared port.
+- **2001-02:** fixes a kernel crash in the VLAN tagger with flow offload.
+- **0610 to 0612:** a more reliable start of the switch and of its link to the
+  SoC. 0612 only acts on IPQ53xx.
+
+Jun-Hyuk Kim measured about 2 Gbit/s at 1 % CPU on the Xiaomi BE6500, which has
+the same switch. He uses a different PPE flow engine, so his result does not
+prove that this branch works.
+
+| Traffic on the WR11000 | Expected |
+|---|---|
+| WAN with DHCP or a static address | Hardware offload, to be tested |
+| WAN on a VLAN (`wan.35`) without PPPoE | CPU |
+| WAN with PPPoE, with or without a VLAN | CPU: the PPE code has no PPPoE through a switch |
+| Bridge with VLAN filtering | Not supported by the switch driver |
+
+The GL.iNet GL-BE6500 and GL-BE9300 have a WAN port of their own on the SoC, as
+the SBE1V1K does. PPPoE on a VLAN takes the same path there as on the SBE1V1K.
+
+Next steps:
+
+1. Boot it and check Ethernet, Wi-Fi and installing, with offload off.
+2. Try hardware NAT with DHCP. `/sys/kernel/debug/qca8386/ports` shows the state
+   of the switch.
+3. Then PPPoE through the switch, and Direct Switch.
 
 ## Build
 
@@ -72,6 +93,9 @@ make -j$(nproc)
 - **[louij2](https://github.com/louij2/linksys-spnmx57-openwrt)** published the
   QCA8386 switch driver and PHY patches, made for the Linksys SPNMX57
   (OpenWrt PR #25902).
+- **[Jun-Hyuk Kim](https://github.com/junkim0215/openwrt/tree/be6500-hwoffload)**
+  added the VLAN tags to the QCA8386 driver, found the settings of the switch by
+  measuring on a Xiaomi BE6500, and wrote 0610 to 0612 and 2001-02.
 - **Kamil Bienkiewicz** wrote the checksum fallback (0600).
 - **[JiaY-shi](https://github.com/JiaY-shi)** wrote the IPQ53xx support this
   builds on.
