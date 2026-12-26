@@ -80,8 +80,8 @@ Keep 2.4 GHz at 20 MHz. He reports that 40 MHz can crash the radio firmware.
 ## Hardware offload on the WR11000 and the Xiaomi BE6500
 
 The code for wired NAT and PPPoE is in, but **it has never run**. On both
-routers LAN and WAN are ports of the same switch, on one 2.5 Gbit/s port of the
-SoC. That needed:
+routers LAN and WAN are ports of the same switch, and share one 2.5 Gbit/s link
+to the SoC. That needed:
 
 - **VLAN tags from the switch** (`tag_8021q`), set in the device trees.
 - **0613:** LAN and WAN each get their own interface and MAC address in the PPE.
@@ -106,12 +106,45 @@ works.
 The GL.iNet GL-BE6500 and GL-BE9300 have a WAN port of their own on the SoC, as
 the SBE1V1K does. PPPoE on a VLAN takes the same path there as on the SBE1V1K.
 
+### Separate WAN link (WR11000, experimental)
+
+The WR11000 has a second 2.5 Gbit/s link from the switch to the SoC, and the
+stock firmware uses it for the WAN. To use it here, pick **Cudy WR11000 (separate
+WAN link, experimental)** in `make menuconfig`. **It has never run either.**
+
+The switch then passes the WAN jack through to PPE port 2 without a tag of its
+own, and `wan` is a port of the PPE, as on the SBE1V1K:
+
+- PPPoE and VLANs on the WAN, also both together, take the same offload path as
+  on the SBE1V1K.
+- WAN and LAN have 2.5 Gbit/s each.
+- The WAN jack stays the same, and `ethtool wan` shows its real speed.
+
+How it is done: the switch driver connects switch ports 1 and 5 to each other
+only (`qca,wan-ethernet`, `qca,wan-port`), 0616 starts the second link in the
+switch and keeps it at 2.5 Gbit/s for every speed of the jack, and 0617 makes the
+PPE driver wait for the PHY.
+
+Test it after the normal image works. Both images can be installed over each
+other with `sysupgrade`. If the WAN stays down, LAN and Wi-Fi should still work.
+Useful output:
+
+```sh
+cat /sys/kernel/debug/qca8386/ports    # wan_link, and ports 1 and 5
+ethtool wan
+dmesg | grep -iE 'qca8386|qca8084|PCS0|port 5'
+```
+
+On the Xiaomi BE6500 it is not known if the board has this second link. The stock
+firmware has two Ethernet devices, which speaks for it.
+
 Next steps:
 
 1. Boot it and check Ethernet, Wi-Fi and installing, with offload off.
 2. Try hardware NAT with DHCP, then PPPoE without a VLAN.
    `/sys/kernel/debug/qca8386/ports` shows the state of the switch.
-3. Then a VLAN on the WAN port, and Direct Switch.
+3. On the WR11000, try the image with the separate WAN link.
+4. Then Direct Switch.
 
 ## Build
 
