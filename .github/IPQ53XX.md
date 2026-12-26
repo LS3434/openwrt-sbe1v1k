@@ -106,11 +106,12 @@ works.
 The GL.iNet GL-BE6500 and GL-BE9300 have a WAN port of their own on the SoC, as
 the SBE1V1K does. PPPoE on a VLAN takes the same path there as on the SBE1V1K.
 
-### Separate WAN link (WR11000, experimental)
+### Separate WAN link (experimental)
 
-The WR11000 has a second 2.5 Gbit/s link from the switch to the SoC, and the
-stock firmware uses it for the WAN. To use it here, pick **Cudy WR11000 (separate
-WAN link, experimental)** in `make menuconfig`. **It has never run either.**
+The WR11000 and the Xiaomi BE6500 have a second 2.5 Gbit/s link from the switch
+to the SoC, and their stock firmware uses it. To use it here, pick **Cudy WR11000**
+or **Xiaomi BE6500** with **(separate WAN link, experimental)** in
+`make menuconfig`. **It has never run either.**
 
 The switch then passes the WAN jack through to PPE port 2 without a tag of its
 own, and `wan` is a port of the PPE, as on the SBE1V1K:
@@ -135,15 +136,16 @@ ethtool wan
 dmesg | grep -iE 'qca8386|qca8084|PCS0|port 5'
 ```
 
-On the Xiaomi BE6500 it is not known if the board has this second link. The stock
-firmware has two Ethernet devices, which speaks for it.
+On the Xiaomi BE6500 the second link was found in the stock firmware 1.0.42. Its
+device tree sets switch ports 0 and 5 to 2.5 Gbit/s, and it sends two sockets over
+each link. It does not give one link to the WAN, as is done here.
 
 Next steps:
 
 1. Boot it and check Ethernet, Wi-Fi and installing, with offload off.
 2. Try hardware NAT with DHCP, then PPPoE without a VLAN.
    `/sys/kernel/debug/qca8386/ports` shows the state of the switch.
-3. On the WR11000, try the image with the separate WAN link.
+3. Try the image with the separate WAN link.
 4. Then Direct Switch.
 
 ## Build
