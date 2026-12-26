@@ -82,6 +82,15 @@ define Device/cudy_wr11000
 endef
 TARGET_DEVICES += cudy_wr11000
 
+# The same router with the WAN on the second link between switch and SoC. Both
+# images can be installed over each other with sysupgrade.
+define Device/cudy_wr11000-wan-link
+	$(call Device/cudy_wr11000)
+	DEVICE_VARIANT := (separate WAN link, experimental)
+	DEVICE_DTS := ipq5332-wr11000-wan-link
+endef
+TARGET_DEVICES += cudy_wr11000-wan-link
+
 define Device/ubnt_u7-pro-xgs
 	DEVICE_VENDOR := Ubiquiti
 	DEVICE_MODEL := UniFi U7 Pro XGS

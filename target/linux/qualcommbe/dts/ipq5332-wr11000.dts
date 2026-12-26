@@ -358,9 +358,9 @@
  *   "2:lan 3:lan 4:lan 1:wan 0@eth1"), PHYs at MDIO 1..4.
  *
  * Stock firmware additionally links switch port 5 (QCA8386 UNIPHY0) to PPE
- * port 2 and sends WAN up that second 2.5G lane. The QCA8386 DSA driver only
- * handles one CPU port so far, so this port runs WAN as a regular DSA user
- * port and shares the single 2.5G uplink; PPE port 2 is left off.
+ * port 2 and sends WAN up that second 2.5G lane. Here WAN is a regular DSA
+ * user port and shares the single 2.5G uplink; PPE port 2 is left off.
+ * ipq5332-wr11000-wan-link.dts uses the second lane.
  *
  * Everything on the switch side sits behind one indirect MDIO window: the
  * QCA8386 NSS clock controller (pseudo-PHY 0x18), the QCA8084-style PHY
@@ -417,7 +417,7 @@
 	 * what the vendor mdio driver programs (0xc90f018 = 0x320c41 -> PHYs
 	 * 1..4, 0xc90f014 = 0x1cc5 -> UNIPHY 5..7).
 	 */
-	ethernet-phy-package@1 {
+	qca8386_phys: ethernet-phy-package@1 {
 		compatible = "qcom,qca8084-package";
 		reg = <1>;
 		#address-cells = <1>;
@@ -482,7 +482,7 @@
 		};
 	};
 
-	switch@10 {
+	qca8386_switch: switch@10 {
 		compatible = "qca,qca8386";
 		reg = <0x10>;
 		#address-cells = <1>;
@@ -560,7 +560,7 @@
 				};
 			};
 
-			port@1 {
+			switch_wan: port@1 {
 				reg = <1>;
 				label = "wan";
 				phy-mode = "internal";
@@ -637,7 +637,7 @@
 &qcom_ppe {
 	status = "okay";
 
-	ethernet-ports {
+	ppe_ports: ethernet-ports {
 		#address-cells = <1>;
 		#size-cells = <0>;
 
