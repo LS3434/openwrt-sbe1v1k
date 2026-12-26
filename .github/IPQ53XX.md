@@ -1,14 +1,14 @@
 # IPQ53xx routers: work in progress
 
 The `ipq53xx` branch is for bringing hardware offload to IPQ53xx routers,
-starting with the Cudy WR11000. It is based on `wifi-offload`, merged with
+starting with the Cudy WR11000 and the Xiaomi BE6500. It is based on `wifi-offload`, merged with
 OpenWrt main of 26 December 2026 (kernel 6.18.68). The SBE1V1K is still in it.
 
 > [!WARNING]
 > **Nothing on this branch has run on a router yet.** All patches apply, and
-> the changed drivers and the WR11000 device tree compile. No complete image
-> has been built. Do not flash it to a WR11000 without a serial console and a
-> full backup of the flash, above all of `0:ART`.
+> the changed drivers and the device trees compile. No complete image has been
+> built. Make a full backup of the flash first, above all of `0:ART`. Do not
+> flash a WR11000 without a serial console.
 >
 > For the SBE1V1K, use the tested `wifi-offload` branch.
 
@@ -17,11 +17,15 @@ OpenWrt main of 26 December 2026 (kernel 6.18.68). The SBE1V1K is still in it.
 | Router | State |
 |---|---|
 | Cudy WR11000 | New on this branch, ported from r33bnet's tree, not tested here |
+| Xiaomi BE6500 (RN02) | New on this branch, ported from Jun-Hyuk Kim's tree, not tested here |
 | GL.iNet GL-BE6500, GL-BE9300 | From JiaY-shi's branch, not tested here |
 | Ubiquiti U7 Pro XGS | From JiaY-shi's branch, not tested here |
 
 For IPQ54xx there are only the PPE driver patches from JiaY-shi's branch, and
 no router.
+
+The Xiaomi BE6500 and the GL.iNet GL-BE6500 are different routers. Take care to
+pick the right one in `make menuconfig`.
 
 ## Cudy WR11000
 
@@ -45,13 +49,41 @@ What differs here:
 - **0607** goes back to an older SPI-NAND page sequence. It also changes the
   driver for the GL-BE6500, which has the same kind of flash.
 
-### Hardware offload
+## Xiaomi BE6500
 
-The code for wired NAT and PPPoE is in, but **it has never run**. On the WR11000,
-LAN and WAN are ports of the same switch, on one 2.5 Gbit/s port of the SoC. That
-needed:
+The port is by [Jun-Hyuk Kim](https://github.com/junkim0215/openwrt/tree/be6500-hwoffload),
+who runs it on a real router. IPQ5312, 512 MB RAM, 128 MB flash, four 2.5G ports,
+2.4 GHz and 5 GHz. No 6 GHz and no USB.
 
-- **VLAN tags from the switch** (`tag_8021q`), set in the device tree.
+[His page](https://github.com/junkim0215/xiaomi-be6500-openwrt) describes how to
+get root SSH on the stock firmware, the installation without a serial console and
+the way back. OpenWrt goes to the second slot (`rootfs_1`) with the
+`squashfs-factory.ubi` file. The stock firmware in the first slot is not touched,
+and U-Boot goes back to it if OpenWrt does not start.
+
+What differs here:
+
+- **2.4 GHz firmware:** it is in the image, there is nothing to download. It is
+  version 1.6-01270. He tested 1.4-01734, so watch this radio first.
+- **Wi-Fi:** the two radios are set up as on the GL-BE6500, which has the same
+  chips, with the memory layout of the WR11000. JiaY-shi's ath12k recovers from
+  firmware crashes itself, so his recovery script is left out.
+- **Board data:** his files with additional names. The data is unchanged.
+- **0615:** some units have a flash chip that asks for 1-bit ECC. The controller
+  can only do 4 or 8 bits, so it uses 4 for them.
+- **Left out:** his offload boot guard and status tool, which need his PPE flow
+  engine, and his default for packet steering. He measured more speed without
+  offload with `packet_steering` set to `2`.
+
+Keep 2.4 GHz at 20 MHz. He reports that 40 MHz can crash the radio firmware.
+
+## Hardware offload on the WR11000 and the Xiaomi BE6500
+
+The code for wired NAT and PPPoE is in, but **it has never run**. On both
+routers LAN and WAN are ports of the same switch, on one 2.5 Gbit/s port of the
+SoC. That needed:
+
+- **VLAN tags from the switch** (`tag_8021q`), set in the device trees.
 - **0613:** LAN and WAN each get their own interface and MAC address in the PPE.
   Before, both used the one of the shared port.
 - **0614:** PPPoE on a switch port. The PPE treats it like PPPoE on a VLAN, with
@@ -60,11 +92,11 @@ needed:
 - **0610 to 0612:** a more reliable start of the switch and of its link to the
   SoC. 0612 only acts on IPQ53xx.
 
-Jun-Hyuk Kim measured about 2 Gbit/s at 1 % CPU on the Xiaomi BE6500, which has
-the same switch. He uses a different PPE flow engine, so his result does not
-prove that this branch works.
+Jun-Hyuk Kim measured about 2 Gbit/s at 1 % CPU on the Xiaomi BE6500. He
+uses a different PPE flow engine, so his result does not prove that this branch
+works.
 
-| Traffic on the WR11000 | Expected |
+| Traffic | Expected |
 |---|---|
 | WAN with DHCP or a static address, IPv4 and IPv6 | Hardware offload, to be tested |
 | WAN with PPPoE, no VLAN | Hardware offload, to be tested |
@@ -85,7 +117,7 @@ Next steps:
 
 ```sh
 ./scripts/feeds update -a && ./scripts/feeds install -a
-make menuconfig   # Qualcomm Atheros 802.11be → IPQ53xx → Cudy WR11000
+make menuconfig   # Qualcomm Atheros 802.11be → IPQ53xx → your router
 make -j$(nproc)
 ```
 
@@ -98,7 +130,9 @@ make -j$(nproc)
   (OpenWrt PR #25902).
 - **[Jun-Hyuk Kim](https://github.com/junkim0215/openwrt/tree/be6500-hwoffload)**
   added the VLAN tags to the QCA8386 driver, found the settings of the switch by
-  measuring on a Xiaomi BE6500, and wrote 0610 to 0612 and 2001-02.
+  measuring on a Xiaomi BE6500, and wrote 0610 to 0612 and 2001-02. The Xiaomi
+  BE6500 port is his too.
+- **George Moussalem** wrote the ECC default (0615).
 - **Kamil Bienkiewicz** wrote the checksum fallback (0600).
 - **[JiaY-shi](https://github.com/JiaY-shi)** wrote the IPQ53xx support this
   builds on.
