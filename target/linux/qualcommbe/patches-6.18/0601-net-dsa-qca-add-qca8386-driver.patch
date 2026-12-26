@@ -12,7 +12,7 @@ SPNMX57. Here it is used for the Cudy WR11000 (IPQ5322).
 ---
 --- a/drivers/net/dsa/qca/Kconfig
 +++ b/drivers/net/dsa/qca/Kconfig
-@@ -24,3 +24,12 @@ config NET_DSA_QCA8K_LEDS_SUPPORT
+@@ -24,3 +24,13 @@ config NET_DSA_QCA8K_LEDS_SUPPORT
  	help
  	  This enabled support for LEDs present on the Qualcomm Atheros
  	  QCA8K Ethernet switch chips.
@@ -21,6 +21,7 @@ SPNMX57. Here it is used for the Cudy WR11000 (IPQ5322).
 +	tristate "Qualcomm QCA8386 (Manhattan) Ethernet switch support"
 +	depends on NET_DSA
 +	select NET_DSA_TAG_QCA
++	select NET_DSA_TAG_VSC73XX_8021Q
 +	select REGMAP
 +	help
 +	  This enables support for the Qualcomm QCA8386 ("Manhattan"/MHT)

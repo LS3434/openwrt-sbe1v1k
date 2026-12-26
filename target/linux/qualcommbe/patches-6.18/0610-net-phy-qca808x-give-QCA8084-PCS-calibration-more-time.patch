@@ -1,0 +1,57 @@
+From: Jun-Hyuk Kim <junhyukkim38@gmail.com>
+Subject: [PATCH] net: phy: qca808x: give QCA8084 PCS calibration more time
+
+The PCS calibration poll gave up after 100 ms. The vendor boot loader
+waits for calibration done without any limit. Wait up to 1 s, and if
+that still times out, run the analog reset and calibration once more.
+
+[Only the calibration part: this tree brings the SerDes up differently.]
+
+Signed-off-by: Jun-Hyuk Kim <junhyukkim38@gmail.com>
+---
+--- a/drivers/net/phy/qcom/qca8084_serdes.c
++++ b/drivers/net/phy/qcom/qca8084_serdes.c
+@@ -396,7 +396,13 @@ static int qca8084_pcs_set_interface_mode(struct mdio_device *mdio_dev,
+ 				  FIELD_PREP(QP_USXG_OPTION1_DATAPASS, data));
+ }
+ 
+-static int qca8084_do_calibration(struct mdio_device *mdio_dev)
++/* The vendor boot loader polls for calibration done without a time limit;
++ * 100 ms is not always enough here, so allow 1 s.
++ */
++#define QCA8084_CALIBRATION_TIMEOUT_US		1000000
++#define QCA8084_CALIBRATION_ATTEMPTS		2
++
++static int qca8084_do_calibration_once(struct mdio_device *mdio_dev)
+ {
+ 	int ret;
+ 
+@@ -414,8 +420,26 @@ static int qca8084_do_calibration(struct mdio_device *mdio_dev)
+ 	/* Wait calibration done */
+ 	return read_poll_timeout(mdiodev_c45_read, ret,
+ 				 (ret & CALIBRATION_DONE),
+-				 100, 100000, true, mdio_dev,
+-				 MDIO_MMD_PMAPMD, CALIBRATION4);
++				 100, QCA8084_CALIBRATION_TIMEOUT_US, true,
++				 mdio_dev, MDIO_MMD_PMAPMD, CALIBRATION4);
++}
++
++/* Run the analog reset and calibration, and repeat it once on timeout. */
++static int qca8084_do_calibration(struct mdio_device *mdio_dev)
++{
++	int i, ret;
++
++	for (i = 0; i < QCA8084_CALIBRATION_ATTEMPTS; i++) {
++		ret = qca8084_do_calibration_once(mdio_dev);
++		if (ret != -ETIMEDOUT)
++			break;
++
++		if (i + 1 < QCA8084_CALIBRATION_ATTEMPTS)
++			dev_warn(&mdio_dev->dev,
++				 "PCS calibration timeout, retrying\n");
++	}
++
++	return ret;
+ }
+ 
+ 

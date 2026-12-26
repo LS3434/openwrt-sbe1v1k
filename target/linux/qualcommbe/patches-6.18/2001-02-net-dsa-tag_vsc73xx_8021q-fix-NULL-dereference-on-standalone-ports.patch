@@ -1,0 +1,62 @@
+From: Jun-Hyuk Kim <junhyukkim38@gmail.com>
+Subject: [PATCH] net: dsa: tag_vsc73xx_8021q: fix NULL dereference on standalone ports
+
+dsa_default_offload_fwd_mark() sets skb->offload_fwd_mark on receive
+for every frame from a user port that is under a bridge. On the
+normal paths the bridge takes care of the mark: br_pass_frame_up()
+clears it before a frame is passed up and routed, and br_forward()
+sets it again from tx_fwd_offload. A path that bypasses the bridge
+keeps it. The netfilter flowtable takes a packet at the netdev ingress
+hook of the bridged user port and transmits it with dev_queue_xmit()
+on the output device (nf_flow_queue_xmit()), which can be a standalone
+user port of the same switch, e.g. the WAN port of a router.
+
+vsc73xx_xmit() then treats the mark as "forwarded by the bridge",
+dsa_port_bridge_dev_get() returns NULL for the standalone port, and
+br_vlan_enabled() dereferences it:
+
+  pc : br_vlan_enabled+0x0
+  lr : vsc73xx_xmit+0x58
+  ...
+  vsc73xx_xmit
+  dsa_user_xmit
+  __dev_queue_xmit
+  nf_flow_offload_ip_hook
+  nf_flow_offload_inet_hook
+  ...
+  gro_cell_poll
+
+Reproduced on 6.18 with a switch driven through the vsc73xx-8021q
+tagger: LAN user ports in a VLAN-unaware bridge, the WAN user port
+standalone, a software flowtable over the LAN and WAN ports (OpenWrt
+fw4 with flow_offloading=1) and one routed LAN->WAN TCP connection.
+The crash follows as soon as the connection is offloaded to the
+flowtable. Plain routing does not crash, the bridge clears the mark.
+
+Only take the bridge TX path if the port is under a bridge; otherwise
+send the frame with the standalone VID like any unmarked frame.
+
+sja1105_imprecise_xmit() in tag_sja1105.c has the same pattern (mark
+set, dsa_port_bridge_dev_get() passed to br_vlan_enabled() without a
+NULL check, since b6ad86e6ad6c ("net: dsa: sja1105: add bridge TX data
+plane offload based on tag_8021q")); it is not changed here.
+
+Fixes: 6c87e1a47928 ("net: dsa: vsc73xx: introduce tag 8021q for vsc73xx")
+Signed-off-by: Jun-Hyuk Kim <junhyukkim38@gmail.com>
+---
+--- a/net/dsa/tag_vsc73xx_8021q.c
++++ b/net/dsa/tag_vsc73xx_8021q.c
+@@ -17,7 +17,12 @@ vsc73xx_xmit(struct sk_buff *skb, struct net_device *netdev)
+ 	u16 tpid = ntohs(dsa_tag_8021q_proto(dp->ds));
+ 	u8 pcp;
+ 
+-	if (skb->offload_fwd_mark) {
++	/* skb->offload_fwd_mark set on RX by a bridged port may survive to
++	 * the xmit of a port outside any bridge when the packet bypasses
++	 * the bridge, e.g. through the netfilter flowtable. Only take the
++	 * bridge path if this port really is under a bridge.
++	 */
++	if (skb->offload_fwd_mark && dsa_port_bridge_dev_get(dp)) {
+ 		unsigned int bridge_num = dsa_port_bridge_num_get(dp);
+ 		struct net_device *br = dsa_port_bridge_dev_get(dp);
+ 

@@ -548,6 +548,11 @@
 				reg = <0>;
 				ethernet = <&gmac1>;
 				phy-mode = "2500base-x";
+				/*
+				 * VLAN based tags, so that the PPE can tell LAN
+				 * and WAN apart for hardware flow offload.
+				 */
+				dsa-tag-protocol = "vsc73xx-8021q";
 
 				fixed-link {
 					speed = <2500>;

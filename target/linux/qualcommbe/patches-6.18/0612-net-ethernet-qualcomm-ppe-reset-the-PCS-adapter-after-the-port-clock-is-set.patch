@@ -1,0 +1,191 @@
+From: Jun-Hyuk Kim <junhyukkim38@gmail.com>
+Subject: [PATCH] net: ethernet: qualcomm: ppe: reset the PCS adapter after the port clock is set
+
+phylink calls .pcs_link_up before .mac_link_up. On the IPQ PCS the
+former pulses the MII adapter reset; the latter sets the PPE port MAC
+clocks to the link speed rate. The adapter, which joins the PCS and the
+port MAC clock domains, thus leaves reset before those clocks run at
+their final rate. On the Xiaomi BE6500 (PPE port 1, 2500BASE-X to the
+QCA8386) some boots come up with every frame the SoC sends failing the
+switch's FCS check; a single adapter reset by hand ends it at once,
+while resets of the switch MAC and SerDes do not. The vendor driver
+sets the port speed clock first and resets the adapter after it.
+
+Add ipq_pcs_adapter_reset() (waits up to 50 ms for the PCS link, then
+holds the adapter in reset for 1 ms) and call it from the PPE
+.mac_link_up once the clocks are set, before the MAC is enabled.
+qcom_ppe parameter pcs_adpt_reset_after_clk (default on) turns it off
+to compare.
+
+Export edma_port_pcs_adapter_reset() so the DSA switch driver can run
+the same reset on its conduit when it sees the frames arrive corrupted.
+
+[Limited to IPQ5332, where the fault was seen, so that the SBE1V1K keeps its
+tested behaviour.]
+
+Signed-off-by: Jun-Hyuk Kim <junhyukkim38@gmail.com>
+---
+--- a/drivers/net/ethernet/qualcomm/ppe/edma_port.c
++++ b/drivers/net/ethernet/qualcomm/ppe/edma_port.c
+@@ -9,6 +9,7 @@
+ #include <linux/net.h>
+ #include <linux/netdevice.h>
+ #include <linux/of_net.h>
++#include <linux/pcs/pcs-qcom-ipq9574.h>
+ #include <linux/phylink.h>
+ #include <net/pkt_cls.h>
+ #include <linux/printk.h>
+@@ -517,6 +518,33 @@ bool edma_port_dev_check(const struct net_device *dev)
+ 	return dev->netdev_ops == &edma_port_netdev_ops;
+ }
+ 
++/**
++ * edma_port_pcs_adapter_reset - Reset the PCS adapter behind an EDMA port.
++ * @netdev: EDMA port netdevice (for example a DSA conduit)
++ *
++ * For a switch driver that sees the frames from this port arrive
++ * corrupted: the same adapter reset as after the link-up clock set.
++ * Sleeps (up to about 50 ms). The caller holds a reference on @netdev;
++ * the port and its PCS live as long as the netdevice.
++ *
++ * Return: 0 on success, -ENODEV if @netdev is not an EDMA port with a
++ * PCS, or the error of ipq_pcs_adapter_reset().
++ */
++int edma_port_pcs_adapter_reset(struct net_device *netdev)
++{
++	struct edma_port_priv *port_priv;
++
++	if (!netdev || !edma_port_dev_check(netdev))
++		return -ENODEV;
++
++	port_priv = netdev_priv(netdev);
++	if (!port_priv->ppe_port || !port_priv->ppe_port->pcs)
++		return -ENODEV;
++
++	return ipq_pcs_adapter_reset(port_priv->ppe_port->pcs);
++}
++EXPORT_SYMBOL_GPL(edma_port_pcs_adapter_reset);
++
+ /**
+  * edma_port_destroy - EDMA port destroy.
+  * @port: PPE port
+--- a/drivers/net/ethernet/qualcomm/ppe/ppe_port.c
++++ b/drivers/net/ethernet/qualcomm/ppe/ppe_port.c
+@@ -20,6 +20,11 @@
+ #include "ppe_port.h"
+ #include "ppe_regs.h"
+ 
++static bool pcs_adpt_reset_after_clk = true;
++module_param(pcs_adpt_reset_after_clk, bool, 0644);
++MODULE_PARM_DESC(pcs_adpt_reset_after_clk,
++		 "Reset the PCS adapter again after the port MAC clocks are set at link up, IPQ5332 only (default on)");
++
+ /* PPE MAC max frame size which including 4bytes FCS */
+ #define PPE_PORT_MAC_MAX_FRAME_SIZE		0x3000
+ 
+@@ -1007,6 +1012,25 @@ static void ppe_port_mac_link_up(struct phylink_config *config,
+ 	if (ret)
+ 		goto err_port_mac_link_up;
+ 
++	/* phylink has reset the PCS adapter in .pcs_link_up, before the
++	 * clocks above were set: reset it again now that they run at their
++	 * final rate, before the MAC is enabled. A port that came up with
++	 * the adapter reset against the old clocks sends every frame with a
++	 * bad FCS until the next adapter reset.
++	 */
++	if (pcs_adpt_reset_after_clk && ppe_port->pcs &&
++	    of_device_is_compatible(ppe_dev->dev->of_node, "qcom,ipq5332-ppe")) {
++		ret = ipq_pcs_adapter_reset(ppe_port->pcs);
++		if (ret && ret != -EOPNOTSUPP)
++			dev_warn(ppe_dev->dev,
++				 "PPE port %d: PCS adapter reset after the clock set: %d\n",
++				 port, ret);
++		else if (!ret)
++			dev_info(ppe_dev->dev,
++				 "PPE port %d: PCS adapter reset after the clock set\n",
++				 port);
++	}
++
+ 	/* Configure PPE MAC according current speed */
+ 	if (mac_type == PPE_MAC_TYPE_GMAC)
+ 		ret = ppe_port_gmac_link_up(ppe_port,
+--- a/drivers/net/pcs/pcs-qcom-ipq9574.c
++++ b/drivers/net/pcs/pcs-qcom-ipq9574.c
+@@ -747,6 +747,60 @@ static int ipq_pcs_link_up_config_usxgmii(struct ipq_pcs *qpcs,
+ 	return regmap_set_bits(qpcs->regmap, reg, val);
+ }
+ 
++/**
++ * ipq_pcs_adapter_reset() - pulse the MII adapter reset of a PCS MII
++ * @pcs: the phylink PCS of the MII, from ipq_pcs_get()
++ *
++ * The adapter sits between the PCS and the port MAC clock domains. It must
++ * come out of reset after the port MAC clocks run at their final rate;
++ * the reset in .pcs_link_up runs before the MAC sets them (phylink calls
++ * .pcs_link_up before .mac_link_up). Call this once the clocks are set.
++ * SGMII, 1000BASE-X and 2500BASE-X only.
++ *
++ * Return: 0, -ENOLINK if the PCS reports no link (the reset is done
++ * anyway), or another negative error code.
++ */
++int ipq_pcs_adapter_reset(struct phylink_pcs *pcs)
++{
++	struct ipq_pcs_mii *qpcs_mii = phylink_pcs_to_qpcs_mii(pcs);
++	struct ipq_pcs *qpcs = qpcs_mii->qpcs;
++	int index = qpcs_mii->index;
++	unsigned int val;
++	int ret, link;
++
++	switch (qpcs->interface) {
++	case PHY_INTERFACE_MODE_SGMII:
++	case PHY_INTERFACE_MODE_QSGMII:
++	case PHY_INTERFACE_MODE_PSGMII:
++	case PHY_INTERFACE_MODE_1000BASEX:
++		break;
++	case PHY_INTERFACE_MODE_2500BASEX:
++		index = 0;
++		break;
++	default:
++		return -EOPNOTSUPP;
++	}
++
++	/* Give the PCS link a moment to come up behind the new clocks */
++	link = regmap_read_poll_timeout(qpcs->regmap, PCS_MII_STS(index), val,
++					val & PCS_MII_LINK_STS, 1000, 50000);
++
++	ret = regmap_clear_bits(qpcs->regmap, PCS_MII_CTRL(index),
++				PCS_MII_ADPT_RESET);
++	if (ret)
++		return ret;
++
++	usleep_range(1000, 1100);
++
++	ret = regmap_set_bits(qpcs->regmap, PCS_MII_CTRL(index),
++			      PCS_MII_ADPT_RESET);
++	if (ret)
++		return ret;
++
++	return link ? -ENOLINK : 0;
++}
++EXPORT_SYMBOL(ipq_pcs_adapter_reset);
++
+ static int ipq_pcs_validate(struct phylink_pcs *pcs, unsigned long *supported,
+ 			    const struct phylink_link_state *state)
+ {
+--- a/include/linux/pcs/pcs-qcom-ipq9574.h
++++ b/include/linux/pcs/pcs-qcom-ipq9574.h
+@@ -11,5 +11,14 @@ struct phylink_pcs;
+ 
+ struct phylink_pcs *ipq_pcs_get(struct device_node *np);
+ void ipq_pcs_put(struct phylink_pcs *pcs);
++int ipq_pcs_adapter_reset(struct phylink_pcs *pcs);
++
++struct net_device;
++
++/* In the qcom_ppe EDMA driver: ipq_pcs_adapter_reset() on the PCS of the
++ * PPE port behind an EDMA netdevice (e.g. a DSA conduit). Not linked
++ * against it: callers outside qcom_ppe take it with symbol_get().
++ */
++int edma_port_pcs_adapter_reset(struct net_device *netdev);
+ 
+ #endif /* __LINUX_PCS_QCOM_IPQ9574_H */

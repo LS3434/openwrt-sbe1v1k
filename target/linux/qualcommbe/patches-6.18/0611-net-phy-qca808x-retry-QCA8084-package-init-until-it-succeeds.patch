@@ -1,0 +1,157 @@
+From: Jun-Hyuk Kim <junhyukkim38@gmail.com>
+Subject: [PATCH] net: phy: qca808x: retry QCA8084 package init until it succeeds
+
+The shared package init ran under phy_package_init_once(), which marks
+the package done before the init runs. When the first PHY's init
+failed, the remaining PHYs skipped it and came up on a half initialized
+package.
+
+Serialize the package init with a mutex and mark it done only after it
+succeeds. A later PHY's config_init then retries it. If enabling the
+package clocks fails partway, disable the ones already enabled so that
+a retry does not leave extra enable counts behind.
+
+Signed-off-by: Jun-Hyuk Kim <junhyukkim38@gmail.com>
+---
+--- a/drivers/net/phy/qcom/qca808x.c
++++ b/drivers/net/phy/qcom/qca808x.c
+@@ -5,6 +5,7 @@
+ #include <linux/of.h>
+ #include <linux/reset.h>
+ #include <linux/clk.h>
++#include <linux/mutex.h>
+ #include <dt-bindings/net/qcom,qca808x.h>
+ 
+ #include "../phylib.h"
+@@ -189,6 +190,7 @@ struct qca808x_priv {
+ 
+ struct qca808x_shared_priv {
+ 	int package_mode;
++	bool init_done;
+ 	struct clk *clk[PACKAGE_CLK_MAX];
+ 	struct mdio_device *mdiodev[2];	/* PCS and XPCS mdio device */
+ };
+@@ -868,9 +870,22 @@ static void qca808x_get_phy_stats(struct phy_device *phydev,
+ 	qcom_phy_get_stats(stats, priv->hw_stats);
+ }
+ 
++/* Package clocks in the order they are enabled. */
++static const int qca8084_package_clk_order[] = {
++	SWITCH_CORE_CLK,
++	APB_BRIDGE_CLK,
++	AHB_CLK,
++	SEC_CTRL_AHB_CLK,
++	TLMM_CLK,
++	TLMM_AHB_CLK,
++	CNOC_AHB_CLK,
++	MDIO_MASTER_AHB_CLK,
++	MDIO_AHB_CLK,
++};
++
+ static int qca8084_package_clock_init(struct qca808x_shared_priv *shared_priv)
+ {
+-	int ret;
++	int i, ret;
+ 
+ 	/* Configure clock rate 312.5MHZ for the PHY package
+ 	 * APB bridge clock tree.
+@@ -879,46 +894,29 @@ static int qca8084_package_clock_init(struct qca808x_shared_priv *shared_priv)
+ 	if (ret)
+ 		return ret;
+ 
+-	ret = clk_prepare_enable(shared_priv->clk[SWITCH_CORE_CLK]);
+-	if (ret)
+-		return ret;
+-
+-	ret = clk_prepare_enable(shared_priv->clk[APB_BRIDGE_CLK]);
+-	if (ret)
+-		return ret;
+-
+-	/* Configure clock rate 104.17MHZ for the PHY package
+-	 * AHB clock tree.
+-	 */
+-	ret = clk_set_rate(shared_priv->clk[AHB_CLK], 104170000);
+-	if (ret)
+-		return ret;
+-
+-	ret = clk_prepare_enable(shared_priv->clk[AHB_CLK]);
+-	if (ret)
+-		return ret;
+-
+-	ret = clk_prepare_enable(shared_priv->clk[SEC_CTRL_AHB_CLK]);
+-	if (ret)
+-		return ret;
+-
+-	ret = clk_prepare_enable(shared_priv->clk[TLMM_CLK]);
+-	if (ret)
+-		return ret;
++	for (i = 0; i < ARRAY_SIZE(qca8084_package_clk_order); i++) {
++		if (qca8084_package_clk_order[i] == AHB_CLK) {
++			/* Configure clock rate 104.17MHZ for the PHY package
++			 * AHB clock tree.
++			 */
++			ret = clk_set_rate(shared_priv->clk[AHB_CLK], 104170000);
++			if (ret)
++				goto err_disable;
++		}
+ 
+-	ret = clk_prepare_enable(shared_priv->clk[TLMM_AHB_CLK]);
+-	if (ret)
+-		return ret;
++		ret = clk_prepare_enable(shared_priv->clk[qca8084_package_clk_order[i]]);
++		if (ret)
++			goto err_disable;
++	}
+ 
+-	ret = clk_prepare_enable(shared_priv->clk[CNOC_AHB_CLK]);
+-	if (ret)
+-		return ret;
++	return 0;
+ 
+-	ret = clk_prepare_enable(shared_priv->clk[MDIO_MASTER_AHB_CLK]);
+-	if (ret)
+-		return ret;
++err_disable:
++	/* Leave no enable count behind, so that a retry starts clean. */
++	while (i--)
++		clk_disable_unprepare(shared_priv->clk[qca8084_package_clk_order[i]]);
+ 
+-	return clk_prepare_enable(shared_priv->clk[MDIO_AHB_CLK]);
++	return ret;
+ }
+ 
+ static int qca8084_phy_package_config_init_once(struct phy_device *phydev)
+@@ -1010,15 +1008,30 @@ static int qca8084_phy_package_config_init_once(struct phy_device *phydev)
+ 	return qca8084_package_clock_init(shared_priv);
+ }
+ 
++/* Serializes the shared package initialization of all QCA8084 PHYs. */
++static DEFINE_MUTEX(qca8084_package_init_lock);
++
+ static int qca8084_config_init(struct phy_device *phydev)
+ {
+-	int ret;
++	struct qca808x_shared_priv *shared_priv = phy_package_get_priv(phydev);
++	int ret = 0;
+ 
+-	if (phy_package_init_once(phydev)) {
++	/* phy_package_init_once() marks the package done before the init runs,
++	 * so one failed attempt would leave the other PHYs on a half
++	 * initialized package. Mark it done only on success instead, so the
++	 * next PHY's config_init retries it.
++	 */
++	mutex_lock(&qca8084_package_init_lock);
++	if (!shared_priv->init_done) {
+ 		ret = qca8084_phy_package_config_init_once(phydev);
+ 		if (ret)
+-			return ret;
++			phydev_err(phydev, "PHY package init failed: %d\n", ret);
++		else
++			shared_priv->init_done = true;
+ 	}
++	mutex_unlock(&qca8084_package_init_lock);
++	if (ret)
++		return ret;
+ 
+ 	if (phydev->interface == PHY_INTERFACE_MODE_10G_QXGMII)
+ 		__set_bit(PHY_INTERFACE_MODE_10G_QXGMII,
