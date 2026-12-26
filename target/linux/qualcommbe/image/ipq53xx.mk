@@ -201,3 +201,13 @@ define Device/xiaomi_be6500
 	IMAGE/sysupgrade.bin := sysupgrade-tar | append-metadata
 endef
 TARGET_DEVICES += xiaomi_be6500
+
+# The same router with the WAN on the second link between switch and SoC, see
+# cudy_wr11000-wan-link.
+define Device/xiaomi_be6500-wan-link
+	$(call Device/xiaomi_be6500)
+	DEVICE_VARIANT := (separate WAN link, experimental)
+	DEVICE_DTS := ipq5312-xiaomi-be6500-wan-link
+	SUPPORTED_DEVICES += xiaomi,be6500
+endef
+TARGET_DEVICES += xiaomi_be6500-wan-link

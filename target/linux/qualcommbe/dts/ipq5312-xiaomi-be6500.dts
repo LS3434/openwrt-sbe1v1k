@@ -474,7 +474,7 @@
 			 <&qca8386_uniphy1_tx312p5m>;
 	};
 
-	ethernet-phy-package@1 {
+	qca8386_phys: ethernet-phy-package@1 {
 		compatible = "qcom,qca8084-package";
 		reg = <1>;
 		#address-cells = <1>;
@@ -544,7 +544,7 @@
 	};
 
 	/* QCA8386 switch register window at pseudo-PHY 0x10 */
-	switch@10 {
+	qca8386_switch: switch@10 {
 		compatible = "qca,qca8386";
 		reg = <0x10>;
 		#address-cells = <1>;
@@ -622,7 +622,7 @@
 				};
 			};
 
-			port@1 {
+			switch_wan: port@1 {
 				reg = <1>;
 				label = "wan";
 				phy-mode = "internal";
@@ -668,11 +668,14 @@
 &qcom_ppe {
 	status = "okay";
 
-	ethernet-ports {
+	ppe_ports: ethernet-ports {
 		#address-cells = <1>;
 		#size-cells = <0>;
 
-		/* stock: dp2, qcom,id 1, is_switch_connected, UNIPHY0 */
+		/* stock: dp2, qcom,id 1, is_switch_connected, UNIPHY0. The
+		 * second link to the switch (stock: dp1, qcom,id 2, UNIPHY1) is
+		 * only used in ipq5312-xiaomi-be6500-wan-link.dts.
+		 */
 		ppe_port1: port@1 {
 			reg = <1>;
 			phy-mode = "2500base-x";
@@ -745,10 +748,10 @@
 };
 
 /*
- * Memory for the radios. tzapp, m3-dump, q6-etr and q6-caldb are where the
- * stock firmware 1.0.29 has them. q6-region, host-ddr, mlo-global-mem and the
- * QCN6224 memory follow the vendor layout for 512 MB boards, as on the Cudy
- * WR11000.
+ * Memory for the radios. q6-region, host-ddr (stock: qcom,bdf-addr), m3-dump,
+ * q6-etr and q6-caldb are where the stock firmware 1.0.42 has them. The QCN6224
+ * gets 37 MB, as in the stock firmware, but directly behind mlo-global-mem, which
+ * is 1 MB larger than there. Same as on the Cudy WR11000.
  */
 / {
 	reserved-memory {

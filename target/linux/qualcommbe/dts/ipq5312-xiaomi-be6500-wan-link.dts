@@ -1,0 +1,128 @@
+// SPDX-License-Identifier: GPL-2.0-or-later OR MIT
+/*
+ * Xiaomi BE6500 with the WAN on its own link to the SoC. EXPERIMENTAL.
+ *
+ *   WAN jack - PHY 1 - switch port 1 <-> switch port 5 - UNIPHY1 (pcs1) - PPE port 2
+ *   LAN jacks - PHY 2..4 - switch ports 2..4 - switch port 0 - UNIPHY0 (pcs0) - PPE port 1
+ *
+ * The stock firmware uses both links as well (1.0.42: switch_cpu_bmp = 0x21,
+ * ports 0 and 5 forced to 2.5G), but with two sockets on each. Here "wan" is a
+ * port of the PPE and not of the switch, so that PPPoE and VLANs on it can be
+ * offloaded, and WAN and LAN have 2.5 Gbit/s each.
+ */
+
+#include "ipq5312-xiaomi-be6500.dts"
+
+/ {
+	model = "Xiaomi BE6500 (separate WAN link)";
+};
+
+/*
+ * 312.4 MHz instead of the real 312.5 MHz, on purpose. The clock of switch
+ * port 5 takes the nearest source, and that is still this one. The clock of
+ * switch port 4 (a LAN jack) can use this source too, but wants an exact match,
+ * so it stays on UNIPHY1. With 312.5 MHz that LAN port would depend on the WAN
+ * link.
+ */
+&qca8386_uniphy0_rx {
+	clock-frequency = <312400000>;
+};
+
+&qca8386_uniphy0_tx {
+	clock-frequency = <312400000>;
+};
+
+&qca8386_phys {
+	/* PCS0 (UNIPHY0) SGMII+ carrying switch port 5. */
+	pcs-phy@5 {
+		compatible = "qcom,qca8k-pcs-phy";
+		reg = <5>;
+		clocks = <&qca8386_nsscc NSS_CC_SRDS0_SYS_CLK>,
+			 <&qca8386_uniphy0_tx>,
+			 <&qca8386_uniphy0_rx>;
+		clock-names = "pcs", "pcs_rx_root", "pcs_tx_root";
+		resets = <&qca8386_nsscc NSS_CC_SRDS0_SYS_ARES>;
+	};
+};
+
+&qca8386_ephy1 {
+	qcom,switch-rate-match;
+};
+
+/delete-node/ &switch_wan;
+
+&qca8386_switch {
+	/* Pass switch port 1 through to PPE port 2, without DSA. */
+	qca,wan-ethernet = <&ppe_port2>;
+	qca,wan-port = <1>;
+
+	clocks = <&qca8386_nsscc NSS_CC_MAC0_TX_CLK>,
+		 <&qca8386_nsscc NSS_CC_MAC0_RX_CLK>,
+		 <&qca8386_nsscc NSS_CC_MAC0_TX_SRDS1_CLK>,
+		 <&qca8386_nsscc NSS_CC_MAC0_RX_SRDS1_CLK>,
+		 <&qca8386_nsscc NSS_CC_MAC1_TX_CLK>,
+		 <&qca8386_nsscc NSS_CC_MAC1_RX_CLK>,
+		 <&qca8386_nsscc NSS_CC_MAC1_GEPHY0_TX_CLK>,
+		 <&qca8386_nsscc NSS_CC_MAC1_GEPHY0_RX_CLK>,
+		 <&qca8386_nsscc NSS_CC_MAC2_TX_CLK>,
+		 <&qca8386_nsscc NSS_CC_MAC2_RX_CLK>,
+		 <&qca8386_nsscc NSS_CC_MAC2_GEPHY1_TX_CLK>,
+		 <&qca8386_nsscc NSS_CC_MAC2_GEPHY1_RX_CLK>,
+		 <&qca8386_nsscc NSS_CC_MAC3_TX_CLK>,
+		 <&qca8386_nsscc NSS_CC_MAC3_RX_CLK>,
+		 <&qca8386_nsscc NSS_CC_MAC3_GEPHY2_TX_CLK>,
+		 <&qca8386_nsscc NSS_CC_MAC3_GEPHY2_RX_CLK>,
+		 <&qca8386_nsscc NSS_CC_MAC4_TX_CLK>,
+		 <&qca8386_nsscc NSS_CC_MAC4_RX_CLK>,
+		 <&qca8386_nsscc NSS_CC_MAC4_GEPHY3_TX_CLK>,
+		 <&qca8386_nsscc NSS_CC_MAC4_GEPHY3_RX_CLK>,
+		 <&qca8386_nsscc NSS_CC_MAC5_TX_CLK>,
+		 <&qca8386_nsscc NSS_CC_MAC5_RX_CLK>,
+		 <&qca8386_nsscc NSS_CC_MAC5_TX_SRDS0_CLK>,
+		 <&qca8386_nsscc NSS_CC_MAC5_RX_SRDS0_CLK>;
+	clock-names = "mac0_tx", "mac0_rx",
+		      "mac0_tx_srds1", "mac0_rx_srds1",
+		      "mac1_tx", "mac1_rx",
+		      "mac1_gephy_tx", "mac1_gephy_rx",
+		      "mac2_tx", "mac2_rx",
+		      "mac2_gephy_tx", "mac2_gephy_rx",
+		      "mac3_tx", "mac3_rx",
+		      "mac3_gephy_tx", "mac3_gephy_rx",
+		      "mac4_tx", "mac4_rx",
+		      "mac4_gephy_tx", "mac4_gephy_rx",
+		      "mac5_tx", "mac5_rx",
+		      "mac5_tx_srds0", "mac5_rx_srds0";
+};
+
+&pcs1 {
+	status = "okay";
+};
+
+&ppe_ports {
+	ppe_port2: port@2 {
+		reg = <2>;
+		phy-mode = "2500base-x";
+		label = "wan";
+		phy-handle = <&qca8386_ephy1>;
+		pcs-handle = <&pcs1_ch0>;
+		nvmem-cells = <&macaddr_art_0 0>;
+		nvmem-cell-names = "mac-address";
+		clocks = <&nsscc NSS_CC_PORT2_MAC_CLK>,
+			 <&nsscc NSS_CC_PORT2_RX_CLK>,
+			 <&nsscc NSS_CC_PORT2_TX_CLK>;
+		clock-names = "mac",
+			      "rx",
+			      "tx";
+		resets = <&nsscc NSS_CC_PORT2_MAC_CLK_ARES>,
+			 <&nsscc NSS_CC_PORT2_RX_CLK_ARES>,
+			 <&nsscc NSS_CC_PORT2_TX_CLK_ARES>;
+		reset-names = "mac",
+			      "rx",
+			      "tx";
+	};
+};
+
+/* LAN address, as in the stock firmware. The other one is on "wan" now. */
+&ppe_port1 {
+	nvmem-cells = <&macaddr_art_6 0>;
+};
