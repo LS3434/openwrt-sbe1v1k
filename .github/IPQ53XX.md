@@ -47,12 +47,15 @@ What differs here:
 
 ### Hardware offload
 
-The code for wired NAT is in, but **it has never run**. On the WR11000, LAN and
-WAN are ports of the same switch, on one 2.5 Gbit/s port of the SoC. That needed:
+The code for wired NAT and PPPoE is in, but **it has never run**. On the WR11000,
+LAN and WAN are ports of the same switch, on one 2.5 Gbit/s port of the SoC. That
+needed:
 
 - **VLAN tags from the switch** (`tag_8021q`), set in the device tree.
 - **0613:** LAN and WAN each get their own interface and MAC address in the PPE.
   Before, both used the one of the shared port.
+- **0614:** PPPoE on a switch port. The PPE treats it like PPPoE on a VLAN, with
+  the tag of the switch as the VLAN.
 - **2001-02:** fixes a kernel crash in the VLAN tagger with flow offload.
 - **0610 to 0612:** a more reliable start of the switch and of its link to the
   SoC. 0612 only acts on IPQ53xx.
@@ -63,9 +66,9 @@ prove that this branch works.
 
 | Traffic on the WR11000 | Expected |
 |---|---|
-| WAN with DHCP or a static address | Hardware offload, to be tested |
-| WAN on a VLAN (`wan.35`) without PPPoE | CPU |
-| WAN with PPPoE, with or without a VLAN | CPU: the PPE code has no PPPoE through a switch |
+| WAN with DHCP or a static address, IPv4 and IPv6 | Hardware offload, to be tested |
+| WAN with PPPoE, no VLAN | Hardware offload, to be tested |
+| WAN on a VLAN (`wan.35`), with or without PPPoE | CPU: the frames have two tags, the switch's and the VLAN's |
 | Bridge with VLAN filtering | Not supported by the switch driver |
 
 The GL.iNet GL-BE6500 and GL-BE9300 have a WAN port of their own on the SoC, as
@@ -74,9 +77,9 @@ the SBE1V1K does. PPPoE on a VLAN takes the same path there as on the SBE1V1K.
 Next steps:
 
 1. Boot it and check Ethernet, Wi-Fi and installing, with offload off.
-2. Try hardware NAT with DHCP. `/sys/kernel/debug/qca8386/ports` shows the state
-   of the switch.
-3. Then PPPoE through the switch, and Direct Switch.
+2. Try hardware NAT with DHCP, then PPPoE without a VLAN.
+   `/sys/kernel/debug/qca8386/ports` shows the state of the switch.
+3. Then a VLAN on the WAN port, and Direct Switch.
 
 ## Build
 
