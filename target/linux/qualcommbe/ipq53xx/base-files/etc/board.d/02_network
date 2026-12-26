@@ -30,6 +30,10 @@ ipq53xx_setup_interfaces()
 			ucidef_set_label_macaddr "$lan_mac"
 		fi
 		;;
+	xiaomi,be6500)
+		# The MAC addresses come from the device tree.
+		ucidef_set_interfaces_lan_wan "lan1 lan2 lan3" "wan"
+		;;
 	ubnt,u7-pro-xgs)
 		ucidef_set_interface_lan "lan"
 		;;

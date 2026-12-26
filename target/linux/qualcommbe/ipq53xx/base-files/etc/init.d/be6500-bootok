@@ -1,0 +1,52 @@
+#!/bin/sh /etc/rc.common
+# SPDX-License-Identifier: GPL-2.0-only
+#
+# Mark the current boot as successful for the Xiaomi dual-slot U-Boot,
+# like the stock /etc/init.d/boot_check, and keep the U-Boot serial
+# console and boot delay on (uart_en=1, boot_wait=on, as qualcommax sets
+# for its Xiaomi devices at sysupgrade; the stock defaults are 0/off and
+# the stock U-Boot then disables its console). Only touches the env when
+# a value actually differs, and writes all changes in one fw_setenv call.
+
+START=99
+
+boot() {
+	local slot changes key want have
+	local script=/tmp/be6500-bootok.env
+
+	[ "$(board_name)" = "xiaomi,be6500" ] || return 0
+
+	# Not booted from flash (e.g. TFTP initramfs): leave the env alone.
+	grep -q "ubi.mtd=rootfs_1" /proc/cmdline &&
+	grep -q " /rom squashfs " /proc/mounts || {
+		logger -t be6500-bootok "not booted from rootfs_1 squashfs, env unchanged"
+		return 0
+	}
+
+	slot="$(fw_printenv -n flag_boot_rootfs 2>/dev/null)" || {
+		logger -t be6500-bootok "cannot read flag_boot_rootfs, env unchanged"
+		return 1
+	}
+
+	: > "$script"
+	changes=""
+	for key in flag_boot_success=1 flag_try_sys1_failed=0 \
+		   flag_try_sys2_failed=0 flag_ota_reboot=0 \
+		   "flag_last_success=$slot" uart_en=1 boot_wait=on; do
+		want="${key#*=}"
+		key="${key%%=*}"
+		have="$(fw_printenv -n "$key" 2>/dev/null)"
+		[ "$have" = "$want" ] && continue
+		echo "$key $want" >> "$script"
+		changes="$changes $key:${have:-<unset>}->$want"
+	done
+
+	if [ -z "$changes" ]; then
+		logger -t be6500-bootok "slot $slot ok, env already up to date"
+	elif fw_setenv -s "$script"; then
+		logger -t be6500-bootok "slot $slot ok, set$changes"
+	else
+		logger -t be6500-bootok "fw_setenv failed:$changes"
+	fi
+	rm -f "$script"
+}

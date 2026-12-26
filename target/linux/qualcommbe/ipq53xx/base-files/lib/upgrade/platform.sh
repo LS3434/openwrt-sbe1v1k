@@ -136,6 +136,14 @@ platform_do_upgrade() {
 		platform_check_image "$1" || exit 1
 		emmc_do_upgrade "$1" || exit 1
 		;;
+	xiaomi,be6500)
+		# OpenWrt lives only in the second slot (rootfs_1). The stock
+		# slot (rootfs) is never attached or written.
+		CI_UBIPART="rootfs_1"
+		CI_KERNPART="kernel"
+		CI_ROOTPART="ubi_rootfs"
+		nand_do_upgrade "$1"
+		;;
 	ubnt,u7-pro-xgs)
 		CI_KERNPART="kernel0"
 		fit_do_upgrade "$1"
@@ -151,7 +159,8 @@ platform_check_image() {
 	[ "$#" -gt 1 ] && return 1
 
 	case "$(board_name)" in
-	cudy,wr11000)
+	cudy,wr11000|\
+	xiaomi,be6500)
 		return 0
 		;;
 	gl.inet,gl-be6500)
