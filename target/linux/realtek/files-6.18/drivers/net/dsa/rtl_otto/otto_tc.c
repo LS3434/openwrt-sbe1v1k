@@ -3,13 +3,16 @@
 #include <net/dsa.h>
 #include <linux/delay.h>
 #include <linux/etherdevice.h>
+#include <linux/if_vlan.h>
 #include <linux/math64.h>
 #include <linux/netdevice.h>
 #include <linux/regmap.h>
 #include <net/flow_offload.h>
+#include <net/psample.h>
 #include <linux/rhashtable.h>
 #include <asm/mach-rtl-otto/mach-rtl-otto.h>
 
+#include "otto_mac.h"
 #include "otto_mirror.h"
 #include "otto_pie.h"
 #include "otto_qos.h"
@@ -24,8 +27,10 @@ struct rtl83xx_flow {
 	struct otto_dsa_priv *priv;
 	struct pie_rule rule;
 	u32 flags;
+	bool may_match_bcast;
 };
 
+#define RTL930X_SFLOW_CTRL			(0xBEA0)
 #define RTL930X_BANDWIDTH_CTRL_EGRESS(port)	(0x7660 + (port * 16))
 #define RTL930X_BANDWIDTH_CTRL_INGRESS(port)	(0x8068 + (port * 4))
 #define RTL930X_BANDWIDTH_CTRL_QUEUE_SET0(port, queue) \
@@ -41,6 +46,7 @@ struct rtl83xx_flow {
 #define RTL930X_BANDWIDTH_CTRL_INGRESS_BURST_MAX \
 						GENMASK(30, 0)
 
+#define RTL931X_SFLOW_CTRL			(0x8400)
 #define RTL931X_BANDWIDTH_CTRL_EGRESS(port)	(0x2164 + (port * 8))
 #define RTL931X_EGBW_LB_CTRL			0x2160
 #define RTL931X_EGBW_LB_CTRL_TOKEN		GENMASK(15, 0)
@@ -58,6 +64,11 @@ struct rtl83xx_flow {
 
 #define RTL930X_INGRESS_FC_CTRL(port)		(0x81CC + ((port / 29) * 4))
 #define RTL930X_INGRESS_FC_CTRL_EN(port)	BIT(port % 29)
+
+#define RTL93XX_SFLOW_CTRL_SMPL_SEL		BIT(0)
+#define RTL93XX_SFLOW_CTRL_CPU_SEL		BIT(1)
+#define RTL93XX_SFLOW_PORT_CTRL(ctrl, port)	((ctrl) + 4 + ((port) * 4))
+#define RTL93XX_SFLOW_PORT_RATE_INGRESS		GENMASK(15, 0)
 
 /* Parse the flow rule for the matching conditions */
 static int otto_tc_parse_flow_rule(struct otto_dsa_priv *priv,
@@ -81,7 +92,8 @@ static int otto_tc_parse_flow_rule(struct otto_dsa_priv *priv,
 			 BIT_ULL(FLOW_DISSECTOR_KEY_VLAN) |
 			 BIT_ULL(FLOW_DISSECTOR_KEY_IPV4_ADDRS) |
 			 BIT_ULL(FLOW_DISSECTOR_KEY_IPV6_ADDRS) |
-			 BIT_ULL(FLOW_DISSECTOR_KEY_PORTS);
+			 BIT_ULL(FLOW_DISSECTOR_KEY_PORTS) |
+			 BIT_ULL(FLOW_DISSECTOR_KEY_ICMP);
 	if (dissector->used_keys & ~supported_keys) {
 		dev_err(priv->dev, "unsupported TC keys: used_keys = 0x%llx\n",
 			dissector->used_keys & ~supported_keys);
@@ -160,8 +172,23 @@ static int otto_tc_parse_flow_rule(struct otto_dsa_priv *priv,
 		if (match.mask->vlan_tpid &&
 		    match.key->vlan_tpid != htons(ETH_P_8021Q))
 			return -EOPNOTSUPP;
-		flow->rule.itag = match.key->vlan_id;
-		flow->rule.itag_m = match.mask->vlan_id;
+		if (match.mask->vlan_id && match.mask->vlan_id != VLAN_VID_MASK)
+			return -EOPNOTSUPP;
+
+		/* An inner tag, and no S-tag before it */
+		flow->rule.itag_exist = true;
+		flow->rule.itag_exist_m = true;
+		flow->rule.otag_exist_m = true;
+
+		/* The VID field holds the PVID for a priority tag (VID 0) */
+		if (match.mask->vlan_id) {
+			flow->rule.itag_fmt = !match.key->vlan_id;
+			flow->rule.itag_fmt_m = true;
+		}
+		if (match.key->vlan_id) {
+			flow->rule.itag = match.key->vlan_id;
+			flow->rule.itag_m = match.mask->vlan_id;
+		}
 	}
 
 	/* cls_flower keeps IPv4 and IPv6 addresses in one union, so an IPv4
@@ -204,7 +231,17 @@ static int otto_tc_parse_flow_rule(struct otto_dsa_priv *priv,
 		flow->rule.sport_m = match.mask->src;
 	}
 
-	/* TODO: ICMP */
+	if (flow_rule_match_key(rule, FLOW_DISSECTOR_KEY_ICMP)) {
+		struct flow_match_icmp match;
+
+		dev_dbg(priv->dev, "match ICMP\n");
+		flow_rule_match_icmp(rule, &match);
+		if (match.mask->id)
+			return -EOPNOTSUPP;
+		flow->rule.icmp_igmp = match.key->type << 8 | match.key->code;
+		flow->rule.icmp_igmp_m = match.mask->type << 8 | match.mask->code;
+	}
+
 	return 0;
 }
 
@@ -248,26 +285,6 @@ static int otto_tc_validate_flow_actions(struct flow_rule *rule)
 
 	if (!count || (drop && count != 1))
 		return -EOPNOTSUPP;
-
-	return 0;
-}
-
-static int otto_tc_parse_fwd(struct otto_dsa_priv *priv,
-			     const struct flow_action_entry *act, struct rtl83xx_flow *flow)
-{
-	struct net_device *dev = act->dev;
-	int port;
-
-	port = rtl83xx_port_is_under(dev, priv);
-	if (port < 0) {
-		netdev_info(dev, "not a DSA port on this switch\n");
-		return -EINVAL;
-	}
-
-	flow->rule.fwd_sel = true;
-	flow->rule.fwd_data = port;
-	dev_dbg(priv->dev, "redirect/mirror to port %d\n", port);
-	otto_tc_flow_bypass_all(flow);
 
 	return 0;
 }
@@ -348,27 +365,25 @@ static int otto_tc_add_flow(struct otto_dsa_priv *priv, struct flow_cls_offload 
 			return -EOPNOTSUPP;
 
 		case FLOW_ACTION_REDIRECT:
-			dev_dbg(priv->dev, "action REDIRECT\n");
-			err = otto_tc_parse_fwd(priv, act, flow);
-			if (err)
-				return err;
-			flow->rule.fwd_act = PIE_ACT_REDIRECT_TO_PORT;
-			break;
-
 		case FLOW_ACTION_MIRRED:
-			dev_dbg(priv->dev, "action MIRRED\n");
-			if (!priv->r->pie_mirror_group) {
-				err = otto_tc_parse_fwd(priv, act, flow);
-				if (err)
-					return err;
-				flow->rule.fwd_act = PIE_ACT_COPY_TO_PORT;
+			port = otto_dsa_port_from_netdev(act->dev, priv);
+			if (port < 0) {
+				NL_SET_ERR_MSG_MOD(f->common.extack,
+						   "target must be a user port on this switch");
+				return port;
+			}
+
+			if (act->id == FLOW_ACTION_REDIRECT || !priv->mirror->pie_group) {
+				flow->rule.fwd_sel = true;
+				flow->rule.fwd_data = port;
+				if (act->id == FLOW_ACTION_REDIRECT)
+					flow->rule.fwd_act = PIE_ACT_REDIRECT_TO_PORT;
+				else
+					flow->rule.fwd_act = PIE_ACT_COPY_TO_PORT;
+				otto_tc_flow_bypass_all(flow);
 				break;
 			}
-			port = rtl83xx_port_is_under(act->dev, priv);
-			if (port < 0) {
-				netdev_info(act->dev, "not a DSA port on this switch\n");
-				return -EINVAL;
-			}
+
 			/* A copy through the forwarding action would take over the
 			 * forwarding decision of the L3 rules in later blocks.
 			 */
@@ -410,7 +425,7 @@ static void otto_tc_drops_poll(struct work_struct *work)
 
 	for (int port = 0; port < priv->r->cpu_port; port++)
 		if (priv->drops_ports & BIT_ULL(port))
-			priv->r->qos_queue_drops_update(priv, port);
+			priv->qos->queue_drops_update(priv, port);
 
 	if (priv->drops_ports)
 		queue_delayed_work(priv->wq, &priv->drops_work, OTTO_TC_DROPS_POLL_INTERVAL);
@@ -422,6 +437,13 @@ int otto_tc_init(struct otto_dsa_priv *priv)
 
 	if (priv->tc_initialized)
 		return 0;
+
+	if (priv->tc->sflow_ctrl) {
+		err = regmap_clear_bits(priv->map, priv->tc->sflow_ctrl,
+					RTL93XX_SFLOW_CTRL_SMPL_SEL | RTL93XX_SFLOW_CTRL_CPU_SEL);
+		if (err)
+			return err;
+	}
 
 	err = rhashtable_init(&priv->tc_ht, &tc_ht_params);
 	if (err)
@@ -437,11 +459,11 @@ int otto_tc_init(struct otto_dsa_priv *priv)
 /* Zero a PIE rule's LOG-table packet counter */
 static void otto_tc_packet_cntr_clear(struct otto_dsa_priv *priv, int counter)
 {
-	if (counter < 0 || !priv->r->packet_cntr_clear)
+	if (counter < 0 || !priv->stats->packet_cntr_clear)
 		return;
 
 	mutex_lock(&priv->reg_mutex);
-	priv->r->packet_cntr_clear(priv, counter);
+	priv->stats->packet_cntr_clear(priv, counter);
 	mutex_unlock(&priv->reg_mutex);
 }
 
@@ -452,7 +474,7 @@ static void otto_tc_packet_cntr_clear(struct otto_dsa_priv *priv, int counter)
 static void otto_tc_packet_cntr_put(struct otto_dsa_priv *priv, int counter)
 {
 	otto_tc_packet_cntr_clear(priv, counter);
-	if (!priv->r->pie_rule_id_is_log_counter)
+	if (!priv->pie->rule_id_is_log_counter)
 		otto_stats_packet_cntr_free(priv, counter);
 }
 
@@ -461,7 +483,7 @@ static void otto_tc_flow_free(void *ptr, void *arg)
 	struct rtl83xx_flow *flow = ptr;
 	struct otto_dsa_priv *priv = arg;
 
-	priv->r->pie_rule_rm(priv, &flow->rule);
+	priv->pie->rule_rm(priv, &flow->rule);
 	otto_tc_packet_cntr_put(priv, flow->rule.packet_cntr);
 	if (flow->rule.mir_sel)
 		otto_mirror_group_put(priv, flow->rule.mir_data);
@@ -493,15 +515,35 @@ void otto_tc_cleanup(struct otto_dsa_priv *priv)
 	mutex_destroy(&priv->tc_flow_lock);
 }
 
+static bool otto_tc_flower_may_match_bcast(struct flow_cls_offload *cls)
+{
+	struct flow_rule *rule = flow_cls_offload_flow_rule(cls);
+	struct flow_match_eth_addrs eth;
+	int i;
+
+	if (!flow_rule_match_key(rule, FLOW_DISSECTOR_KEY_ETH_ADDRS))
+		return true;
+
+	flow_rule_match_eth_addrs(rule, &eth);
+
+	for (i = 0; i < ETH_ALEN; i++)
+		if (~eth.key->dst[i] & eth.mask->dst[i])
+			return false;
+
+	return true;
+}
+
 static int otto_tc_configure_flower(struct otto_dsa_priv *priv,
 				    struct flow_cls_offload *f, int ingress_port)
 {
+	struct otto_dsa_port *p = &priv->ports[ingress_port];
 	struct rtl83xx_flow *flow;
+	bool may_match_bcast;
 	int err = 0;
 
 	dev_dbg(priv->dev, "configuring flower rule\n");
 
-	if (!priv->r->packet_cntr_read || !priv->r->packet_cntr_clear)
+	if (!priv->stats->packet_cntr_read || !priv->stats->packet_cntr_clear)
 		return -EOPNOTSUPP;
 
 	dev_dbg(priv->dev, "cookie %08lx\n", f->cookie);
@@ -514,6 +556,19 @@ static int otto_tc_configure_flower(struct otto_dsa_priv *priv,
 	 */
 	if (!priv->tc_initialized) {
 		err = -ENODEV;
+		goto out_unlock;
+	}
+
+	if (priv->ports[ingress_port].sample_cookie) {
+		NL_SET_ERR_MSG_MOD(f->common.extack, "the port samples its frames");
+		err = -EBUSY;
+		goto out_unlock;
+	}
+
+	may_match_bcast = otto_tc_flower_may_match_bcast(f);
+	if (may_match_bcast && p->storm_bcast) {
+		NL_SET_ERR_MSG_MOD(f->common.extack, "the port polices broadcast frames");
+		err = -EBUSY;
 		goto out_unlock;
 	}
 
@@ -533,6 +588,7 @@ static int otto_tc_configure_flower(struct otto_dsa_priv *priv,
 
 	flow->cookie = f->cookie;
 	flow->priv = priv;
+	flow->may_match_bcast = may_match_bcast;
 	/* kzalloc() leaves this at 0, a valid counter id; -1 means "none". */
 	flow->rule.packet_cntr = -1;
 
@@ -556,7 +612,7 @@ static int otto_tc_configure_flower(struct otto_dsa_priv *priv,
 	 * Elsewhere the rule logs into a counter of its own from the allocator.
 	 */
 	flow->rule.log_sel = true;
-	if (!priv->r->pie_rule_id_is_log_counter) {
+	if (!priv->pie->rule_id_is_log_counter) {
 		flow->rule.packet_cntr = otto_stats_packet_cntr_alloc(priv);
 		if (flow->rule.packet_cntr < 0) {
 			err = -ENOSPC;
@@ -565,14 +621,17 @@ static int otto_tc_configure_flower(struct otto_dsa_priv *priv,
 		flow->rule.log_data = flow->rule.packet_cntr;
 	}
 
-	err = priv->r->pie_rule_add(priv, &flow->rule);
+	err = priv->pie->rule_add(priv, &flow->rule);
 	if (err)
 		goto out_remove;
 
-	if (priv->r->pie_rule_id_is_log_counter)
+	if (priv->pie->rule_id_is_log_counter)
 		flow->rule.packet_cntr = flow->rule.id;
+	if (flow->may_match_bcast)
+		p->pie_bcast++;
 	dev_dbg(priv->dev, "using PIE rule counter %d\n", flow->rule.packet_cntr);
 	otto_tc_packet_cntr_clear(priv, flow->rule.packet_cntr);
+	priv->ports[ingress_port].pie_rules++;
 
 	mutex_unlock(&priv->tc_flow_lock);
 	return 0;
@@ -621,7 +680,10 @@ static int otto_tc_delete_flower(struct otto_dsa_priv *priv,
 	if (err)
 		goto out_unlock;
 
-	priv->r->pie_rule_rm(priv, &flow->rule);
+	priv->pie->rule_rm(priv, &flow->rule);
+	priv->ports[flow->rule.spn].pie_rules--;
+	if (flow->may_match_bcast)
+		priv->ports[flow->rule.spn].pie_bcast--;
 	otto_tc_packet_cntr_put(priv, flow->rule.packet_cntr);
 	if (flow->rule.mir_sel)
 		otto_mirror_group_put(priv, flow->rule.mir_data);
@@ -637,9 +699,9 @@ out_unlock:
 static int otto_tc_stats_flower(struct otto_dsa_priv *priv,
 				struct flow_cls_offload *cls_flower)
 {
-	struct rtl83xx_flow *flow;
-	unsigned long lastused = 0;
 	u32 total_packets, new_packets = 0;
+	struct rtl83xx_flow *flow;
+	u64 lastused = 0;
 	int err = 0;
 
 	dev_dbg(priv->dev, "reading flower rule stats\n");
@@ -663,12 +725,18 @@ static int otto_tc_stats_flower(struct otto_dsa_priv *priv,
 	 */
 	if (flow->rule.packet_cntr >= 0) {
 		mutex_lock(&priv->reg_mutex);
-		total_packets = priv->r->packet_cntr_read(priv, flow->rule.packet_cntr);
+		total_packets = priv->stats->packet_cntr_read(priv, flow->rule.packet_cntr);
 		mutex_unlock(&priv->reg_mutex);
 		dev_dbg(priv->dev, "total packets: %u\n", total_packets);
 
 		new_packets = total_packets - flow->rule.last_packet_cnt;
 		flow->rule.last_packet_cnt = total_packets;
+
+		/* The TC core keeps the largest time, and on 32 bit jiffies starts
+		 * again at 0 five minutes after boot
+		 */
+		if (new_packets)
+			lastused = get_jiffies_64();
 	}
 
 	/* We have no byte counter, report packets only */
@@ -684,7 +752,7 @@ out_unlock:
 static int otto_tc_pie_cls_flower_add(struct otto_dsa_priv *priv, int port,
 				      struct flow_cls_offload *cls, bool ingress)
 {
-	if (!ingress || !priv->r->pie_cls_flower)
+	if (!ingress || !priv->pie->cls_flower)
 		return -EOPNOTSUPP;
 
 	/* No goto chain is offloaded, so in hardware a rule of another chain
@@ -701,7 +769,7 @@ static int otto_tc_pie_cls_flower_add(struct otto_dsa_priv *priv, int port,
 static int otto_tc_pie_cls_flower_del(struct otto_dsa_priv *priv,
 				      struct flow_cls_offload *cls, bool ingress)
 {
-	if (!ingress || !priv->r->pie_cls_flower)
+	if (!ingress || !priv->pie->cls_flower)
 		return -ENOENT;
 
 	return otto_tc_delete_flower(priv, cls);
@@ -710,7 +778,7 @@ static int otto_tc_pie_cls_flower_del(struct otto_dsa_priv *priv,
 static int otto_tc_pie_cls_flower_stats(struct otto_dsa_priv *priv,
 					struct flow_cls_offload *cls, bool ingress)
 {
-	if (!ingress || !priv->r->pie_cls_flower)
+	if (!ingress || !priv->pie->cls_flower)
 		return -ENOENT;
 
 	return otto_tc_stats_flower(priv, cls);
@@ -738,7 +806,7 @@ otto_tc_rate_policy_extract(struct flow_cls_offload *cls)
 	return &rule->action.entries[0];
 }
 
-static bool otto_tc_flower_matches_all(struct flow_cls_offload *cls)
+static bool otto_tc_flower_uses_only(struct flow_cls_offload *cls, u64 keys)
 {
 	struct flow_rule *rule = flow_cls_offload_flow_rule(cls);
 	struct flow_match_control control;
@@ -747,8 +815,8 @@ static bool otto_tc_flower_matches_all(struct flow_cls_offload *cls)
 	if (cls->common.chain_index || cls->common.protocol != htons(ETH_P_ALL))
 		return false;
 
-	if (rule->match.dissector->used_keys &
-	    ~(BIT_ULL(FLOW_DISSECTOR_KEY_CONTROL) | BIT_ULL(FLOW_DISSECTOR_KEY_BASIC)))
+	keys |= BIT_ULL(FLOW_DISSECTOR_KEY_CONTROL) | BIT_ULL(FLOW_DISSECTOR_KEY_BASIC);
+	if (rule->match.dissector->used_keys & ~keys)
 		return false;
 
 	if (flow_rule_match_key(rule, FLOW_DISSECTOR_KEY_BASIC)) {
@@ -764,6 +832,28 @@ static bool otto_tc_flower_matches_all(struct flow_cls_offload *cls)
 	}
 
 	return true;
+}
+
+static bool otto_tc_flower_is_bcast_storm(struct flow_cls_offload *cls,
+					  const struct flow_action_entry *act)
+{
+	struct flow_rule *rule = flow_cls_offload_flow_rule(cls);
+	struct flow_match_eth_addrs eth;
+
+	if (!act || !act->police.rate_pkt_ps || act->police.rate_bytes_ps ||
+	    act->police.avrate || act->police.mtu != U32_MAX ||
+	    act->police.exceed.act_id != FLOW_ACTION_DROP ||
+	    act->police.notexceed.act_id != FLOW_ACTION_ACCEPT)
+		return false;
+
+	if (!otto_tc_flower_uses_only(cls, BIT_ULL(FLOW_DISSECTOR_KEY_ETH_ADDRS)) ||
+	    !flow_rule_match_key(rule, FLOW_DISSECTOR_KEY_ETH_ADDRS))
+		return false;
+
+	flow_rule_match_eth_addrs(rule, &eth);
+
+	return is_zero_ether_addr(eth.mask->src) && is_broadcast_ether_addr(eth.key->dst) &&
+	       is_broadcast_ether_addr(eth.mask->dst);
 }
 
 static bool otto_tc_port_rate_police_validate(const struct flow_action_entry *act)
@@ -787,9 +877,8 @@ static bool otto_tc_port_rate_police_validate(const struct flow_action_entry *ac
 	return true;
 }
 
-int otto_tc_930x_port_rate_police_add(struct dsa_switch *ds, int port,
-				      const struct flow_action_entry *act,
-				      bool ingress)
+static int otto_tc_930x_port_rate_police_add(struct dsa_switch *ds, int port,
+					     const struct flow_action_entry *act, bool ingress)
 {
 	struct otto_dsa_priv *priv = ds->priv;
 	u32 burst;
@@ -835,7 +924,7 @@ int otto_tc_930x_port_rate_police_add(struct dsa_switch *ds, int port,
 			return err;
 	} else {
 		/* the bucket is 16 bit wide and has to hold the burst and one frame */
-		burst = min_t(u32, act->police.burst, U16_MAX - priv->r->max_frame);
+		burst = min_t(u32, act->police.burst, U16_MAX - priv->mac->max_frame);
 
 		err = regmap_write(priv->map, addr + 4, burst);
 		if (err)
@@ -845,9 +934,8 @@ int otto_tc_930x_port_rate_police_add(struct dsa_switch *ds, int port,
 	return regmap_write(priv->map, addr, rate);
 }
 
-int otto_tc_930x_port_rate_police_del(struct dsa_switch *ds, int port,
-				      struct flow_cls_offload *cls,
-				      bool ingress)
+static int otto_tc_930x_port_rate_police_del(struct dsa_switch *ds, int port,
+					     struct flow_cls_offload *cls, bool ingress)
 {
 	struct otto_dsa_priv *priv = ds->priv;
 	u32 addr;
@@ -870,8 +958,8 @@ int otto_tc_930x_port_rate_police_del(struct dsa_switch *ds, int port,
 }
 
 /* A queue below 0 is the shaper of the whole port and a rate of 0 switches the shaper off */
-int otto_tc_930x_egress_shaper_set(struct otto_dsa_priv *priv, int port, int queue,
-				   u64 rate_bytes_ps, u32 burst)
+static int otto_tc_930x_egress_shaper_set(struct otto_dsa_priv *priv, int port, int queue,
+					  u64 rate_bytes_ps, u32 burst)
 {
 	u64 rate = div_u64(rate_bytes_ps, 2000);
 	u32 addr, lb_ctrl;
@@ -912,8 +1000,8 @@ static void otto_tc_931x_q_bw_set(u32 *entry, int lsb, int bits, u32 val)
 	}
 }
 
-int otto_tc_931x_egress_shaper_set(struct otto_dsa_priv *priv, int port, int queue,
-				   u64 rate_bytes_ps, u32 burst)
+static int otto_tc_931x_egress_shaper_set(struct otto_dsa_priv *priv, int port, int queue,
+					  u64 rate_bytes_ps, u32 burst)
 {
 	u32 addr = RTL931X_BANDWIDTH_CTRL_EGRESS(port);
 	u64 rate = div_u64(rate_bytes_ps, 2000);
@@ -953,9 +1041,8 @@ int otto_tc_931x_egress_shaper_set(struct otto_dsa_priv *priv, int port, int que
 	return otto_table_write(RTL9310_TBL_EGR_Q_BW, port, &entry);
 }
 
-int otto_tc_931x_port_rate_police_add(struct dsa_switch *ds, int port,
-				      const struct flow_action_entry *act,
-				      bool ingress)
+static int otto_tc_931x_port_rate_police_add(struct dsa_switch *ds, int port,
+					     const struct flow_action_entry *act, bool ingress)
 {
 	struct otto_dsa_priv *priv = ds->priv;
 	u32 burst;
@@ -982,9 +1069,8 @@ int otto_tc_931x_port_rate_police_add(struct dsa_switch *ds, int port,
 	return regmap_write(priv->map, addr, rate);
 }
 
-int otto_tc_931x_port_rate_police_del(struct dsa_switch *ds, int port,
-				      struct flow_cls_offload *cls,
-				      bool ingress)
+static int otto_tc_931x_port_rate_police_del(struct dsa_switch *ds, int port,
+					     struct flow_cls_offload *cls, bool ingress)
 {
 	struct otto_dsa_priv *priv = ds->priv;
 	u32 addr;
@@ -1007,10 +1093,10 @@ static void otto_tc_qdisc_stats(struct otto_dsa_priv *priv, int port, int queue,
 	struct rtnl_link_stats64 hw, sw;
 	struct Qdisc *root;
 
-	if (!priv->r->qos_queue_drops_update)
+	if (!priv->qos->queue_drops_update)
 		return;
 
-	priv->r->qos_queue_drops_update(priv, port);
+	priv->qos->queue_drops_update(priv, port);
 	for (int q = 0; q < MAX_PRIOS; q++)
 		if (queue < 0 || q == queue)
 			drops += pp->queues[q].drops;
@@ -1048,7 +1134,7 @@ static void otto_tc_drops_track(struct otto_dsa_priv *priv, int port)
 	struct otto_dsa_port *pp = &priv->ports[port];
 	bool track = pp->tbf.offloaded || pp->red.offloaded || pp->ets_offloaded;
 
-	if (!priv->r->qos_queue_drops_update)
+	if (!priv->qos->queue_drops_update)
 		return;
 
 	for (int queue = 0; queue < MAX_PRIOS; queue++)
@@ -1070,15 +1156,222 @@ static void otto_tc_tbf_apply(struct otto_dsa_priv *priv, int port, int queue, b
 	bool offload = allowed && tbf->handle && tbf->rate_bytes_ps && !tbf->child;
 
 	if (offload)
-		offload = !priv->r->tc_egress_shaper_set(priv, port, queue, tbf->rate_bytes_ps,
+		offload = !priv->tc->egress_shaper_set(priv, port, queue, tbf->rate_bytes_ps,
 							 tbf->burst);
 	if (!offload && tbf->offloaded)
-		priv->r->tc_egress_shaper_set(priv, port, queue, 0, 0);
+		priv->tc->egress_shaper_set(priv, port, queue, 0, 0);
 	if (offload && !tbf->offloaded)
 		otto_tc_qdisc_stats(priv, port, queue, &tbf->stats, NULL, false);
 
 	tbf->offloaded = offload;
 	otto_tc_drops_track(priv, port);
+}
+
+static bool otto_tc_flower_is_sample(struct flow_cls_offload *cls)
+{
+	struct flow_rule *rule = flow_cls_offload_flow_rule(cls);
+
+	return flow_offload_has_one_action(&rule->action) &&
+	       rule->action.entries[0].id == FLOW_ACTION_SAMPLE;
+}
+
+static int otto_tc_sample_set(struct otto_dsa_priv *priv, int port, u32 rate)
+{
+	return regmap_update_bits(priv->map, RTL93XX_SFLOW_PORT_CTRL(priv->tc->sflow_ctrl, port),
+				  RTL93XX_SFLOW_PORT_RATE_INGRESS, rate);
+}
+
+static int otto_tc_sample_add(struct otto_dsa_priv *priv, int port,
+			      struct flow_cls_offload *cls, bool ingress)
+{
+	struct flow_rule *rule = flow_cls_offload_flow_rule(cls);
+	const struct flow_action_entry *act = &rule->action.entries[0];
+	struct otto_dsa_port *p = &priv->ports[port];
+	int err;
+
+	if (!IS_REACHABLE(CONFIG_PSAMPLE) || !ingress || !cls->common.skip_sw ||
+	    !priv->tc->sflow_ctrl || !otto_tc_flower_uses_only(cls, 0) ||
+	    !flow_action_basic_hw_stats_check(&rule->action, cls->common.extack))
+		return -EOPNOTSUPP;
+
+	if (!IS_BUILTIN(CONFIG_NET_DSA_RTL83XX) || !IS_BUILTIN(CONFIG_NET_RTL838X)) {
+		NL_SET_ERR_MSG_MOD(cls->common.extack,
+				   "sampling needs the switch and ethernet drivers built in");
+		return -EOPNOTSUPP;
+	}
+
+	if (act->sample.rate > FIELD_MAX(RTL93XX_SFLOW_PORT_RATE_INGRESS)) {
+		NL_SET_ERR_MSG_MOD(cls->common.extack, "the rate can be at most 65535");
+		return -EOPNOTSUPP;
+	}
+
+	guard(mutex)(&priv->tc_flow_lock);
+	guard(mutex)(&priv->reg_mutex);
+
+	if (p->sample_cookie) {
+		NL_SET_ERR_MSG_MOD(cls->common.extack, "the port has a sample rule already");
+		return -EBUSY;
+	}
+
+	if (p->pie_rules || p->rate_police_ingress || p->ingress_mirrors || p->storm_bcast) {
+		NL_SET_ERR_MSG_MOD(cls->common.extack,
+				   "another rule of the port acts on its frames");
+		return -EBUSY;
+	}
+
+	err = otto_tc_sample_set(priv, port, act->sample.rate);
+	if (err)
+		return err;
+
+	psample_group_take(act->sample.psample_group);
+	p->sample_rate = act->sample.rate;
+	p->sample_trunc = act->sample.truncate ? act->sample.trunc_size : U32_MAX;
+	p->sample_user_cookie_len = 0;
+	if (act->user_cookie) {
+		memcpy(p->sample_user_cookie, act->user_cookie->cookie,
+		       act->user_cookie->cookie_len);
+		p->sample_user_cookie_len = act->user_cookie->cookie_len;
+	}
+	p->sample_cookie = cls->cookie;
+	rcu_assign_pointer(p->sample_group, act->sample.psample_group);
+
+	return 0;
+}
+
+static int otto_tc_sample_del(struct otto_dsa_priv *priv, int port,
+			      struct flow_cls_offload *cls)
+{
+	struct otto_dsa_port *p = &priv->ports[port];
+	struct psample_group *group;
+
+	if (!IS_REACHABLE(CONFIG_PSAMPLE))
+		return -ENOENT;
+
+	scoped_guard(mutex, &priv->tc_flow_lock) {
+		guard(mutex)(&priv->reg_mutex);
+
+		if (p->sample_cookie != cls->cookie)
+			return -ENOENT;
+
+		otto_tc_sample_set(priv, port, 0);
+		group = rcu_replace_pointer(p->sample_group, NULL,
+					    lockdep_is_held(&priv->reg_mutex));
+		p->sample_cookie = 0;
+	}
+
+	synchronize_rcu();
+	psample_group_put(group);
+
+	return 0;
+}
+
+void otto_tc_sample_rx(struct net_device *conduit, int port, struct sk_buff *skb)
+{
+	struct dsa_port *cpu_dp = conduit->dsa_ptr;
+	struct psample_metadata md = {};
+	struct psample_group *group;
+	struct otto_dsa_priv *priv;
+	struct otto_dsa_port *p;
+	u16 vlan_tci;
+
+	if (!IS_REACHABLE(CONFIG_PSAMPLE) || !cpu_dp)
+		return;
+
+	priv = cpu_dp->ds->priv;
+	if (port >= priv->r->cpu_port)
+		return;
+
+	p = &priv->ports[port];
+
+	guard(rcu)();
+
+	group = rcu_dereference(p->sample_group);
+	if (!group || !p->dp || !p->dp->user)
+		return;
+
+	md.trunc_size = p->sample_trunc;
+	md.in_ifindex = p->dp->user->ifindex;
+	if (p->sample_user_cookie_len) {
+		md.user_cookie = p->sample_user_cookie;
+		md.user_cookie_len = p->sample_user_cookie_len;
+	}
+	skb->protocol = eth_type_trans(skb, p->dp->user);
+	skb_push(skb, ETH_HLEN);
+	if (eth_type_vlan(skb->protocol) && __skb_vlan_pop(skb, &vlan_tci))
+		return;
+	psample_sample_packet(group, skb, p->sample_rate, &md);
+}
+
+static int otto_tc_storm_bcast_add(struct otto_dsa_priv *priv, int port,
+				   struct flow_cls_offload *cls,
+				   const struct flow_action_entry *act)
+{
+	struct otto_dsa_port *p = &priv->ports[port];
+	u32 burst = act->police.burst_pkt;
+	struct dsa_port *dp;
+	u64 rate;
+	int err;
+
+	rate = div_u64(min_t(u64, act->police.rate_pkt_ps, U32_MAX) * 1000,
+		       priv->storm->milli_pkts);
+	if (!rate || rate > priv->storm->max_rate) {
+		NL_SET_ERR_MSG_MOD(cls->common.extack,
+				   "the rate is outside the range of the broadcast limiter");
+		return -EOPNOTSUPP;
+	}
+
+	if (!burst || burst > priv->storm->max_burst) {
+		NL_SET_ERR_MSG_MOD(cls->common.extack,
+				   "the burst is outside the range of the broadcast limiter");
+		return -EOPNOTSUPP;
+	}
+
+	guard(mutex)(&priv->tc_flow_lock);
+	guard(mutex)(&priv->reg_mutex);
+
+	if (p->storm_bcast || p->pie_bcast || p->rate_police_ingress || p->ingress_mirrors ||
+	    p->sample_cookie) {
+		NL_SET_ERR_MSG_MOD(cls->common.extack,
+				   "another rule of the port acts on broadcast frames");
+		return -EBUSY;
+	}
+
+	dsa_switch_for_each_user_port(dp, priv->ds) {
+		struct otto_dsa_port *other = &priv->ports[dp->index];
+
+		if (other->storm_bcast && other->storm_bcast_police == act->hw_index) {
+			NL_SET_ERR_MSG_MOD(cls->common.extack,
+					   "the police action is shared with another port");
+			return -EBUSY;
+		}
+	}
+
+	err = priv->storm->bcast_set(priv, port, rate, burst);
+	if (!err) {
+		p->storm_bcast = cls->cookie;
+		p->storm_bcast_police = act->hw_index;
+	}
+
+	return err;
+}
+
+static int otto_tc_storm_bcast_del(struct otto_dsa_priv *priv, int port,
+				   struct flow_cls_offload *cls)
+{
+	struct otto_dsa_port *p = &priv->ports[port];
+	int err;
+
+	guard(mutex)(&priv->tc_flow_lock);
+	guard(mutex)(&priv->reg_mutex);
+
+	if (p->storm_bcast != cls->cookie)
+		return -ENOENT;
+
+	err = priv->storm->bcast_set(priv, port, 0, 0);
+	if (!err)
+		p->storm_bcast = 0;
+
+	return err;
 }
 
 int otto_tc_cls_flower_add(struct dsa_switch *ds, int port,
@@ -1089,14 +1382,20 @@ int otto_tc_cls_flower_add(struct dsa_switch *ds, int port,
 	const struct flow_action_entry *act;
 	int ret;
 
+	if (otto_tc_flower_is_sample(cls))
+		return otto_tc_sample_add(priv, port, cls, ingress);
+
 	/* a single rate/bandwidth limiter action on all frames is handled as port policing */
 	act = otto_tc_rate_policy_extract(cls);
 
+	if (ingress && priv->storm && otto_tc_flower_is_bcast_storm(cls, act))
+		return otto_tc_storm_bcast_add(priv, port, cls, act);
+
 	/* everything else is offloaded to the PIE engine */
-	if (!otto_tc_port_rate_police_validate(act) || !otto_tc_flower_matches_all(cls))
+	if (!otto_tc_port_rate_police_validate(act) || !otto_tc_flower_uses_only(cls, 0))
 		return otto_tc_pie_cls_flower_add(priv, port, cls, ingress);
 
-	if (!priv->r->port_rate_police_add)
+	if (!priv->tc->port_rate_police_add)
 		return -EOPNOTSUPP;
 
 	mutex_lock(&priv->reg_mutex);
@@ -1107,12 +1406,24 @@ int otto_tc_cls_flower_add(struct dsa_switch *ds, int port,
 		goto unlock;
 	}
 
+	if (ingress && p->sample_cookie) {
+		NL_SET_ERR_MSG_MOD(cls->common.extack, "the port samples its frames");
+		ret = -EBUSY;
+		goto unlock;
+	}
+
+	if (ingress && p->storm_bcast) {
+		NL_SET_ERR_MSG_MOD(cls->common.extack, "the port polices broadcast frames");
+		ret = -EBUSY;
+		goto unlock;
+	}
+
 	if (!ingress && (p->rate_police_egress || p->tbf.handle)) {
 		ret = -EOPNOTSUPP;
 		goto unlock;
 	}
 
-	ret = priv->r->port_rate_police_add(ds, port, act, ingress);
+	ret = priv->tc->port_rate_police_add(ds, port, act, ingress);
 	if (ret < 0)
 		goto unlock;
 
@@ -1141,9 +1452,19 @@ int otto_tc_cls_flower_del(struct dsa_switch *ds, int port,
 		ret = otto_tc_pie_cls_flower_del(priv, cls, ingress);
 		if (ret != -ENOENT)
 			return ret;
+
+		ret = otto_tc_sample_del(priv, port, cls);
+		if (ret != -ENOENT)
+			return ret;
 	}
 
-	if (!priv->r->port_rate_police_del)
+	if (ingress && priv->storm) {
+		ret = otto_tc_storm_bcast_del(priv, port, cls);
+		if (ret != -ENOENT)
+			return ret;
+	}
+
+	if (!priv->tc->port_rate_police_del)
 		return -EOPNOTSUPP;
 
 	mutex_lock(&priv->reg_mutex);
@@ -1153,7 +1474,7 @@ int otto_tc_cls_flower_del(struct dsa_switch *ds, int port,
 		goto unlock;
 	}
 
-	ret = priv->r->port_rate_police_del(ds, port, cls, ingress);
+	ret = priv->tc->port_rate_police_del(ds, port, cls, ingress);
 	if (ret < 0)
 		goto unlock;
 
@@ -1200,7 +1521,7 @@ static void otto_tc_red_apply(struct otto_dsa_priv *priv, int port, bool queues)
 	bool root = otto_tc_red_usable(&pp->red);
 	int ret;
 
-	if (!priv->r->qos_red_set)
+	if (!priv->qos->red_set)
 		return;
 
 	for (int queue = 0; queue < MAX_PRIOS; queue++) {
@@ -1210,7 +1531,7 @@ static void otto_tc_red_apply(struct otto_dsa_priv *priv, int port, bool queues)
 			params[queue] = &pp->queue_red[queue].params;
 	}
 
-	ret = priv->r->qos_red_set(priv, port, params);
+	ret = priv->qos->red_set(priv, port, params);
 
 	if (root && !ret && !pp->red.offloaded)
 		otto_tc_qdisc_stats(priv, port, -1, &pp->red.stats, NULL, true);
@@ -1258,10 +1579,10 @@ static void otto_tc_ets_apply(struct otto_dsa_priv *priv, int port)
 		if (!offload)
 			otto_tc_tbf_apply(priv, port, queue, false);
 		else if (pp->queues[queue].ets_weight)
-			priv->r->qos_queue_sched_set(priv, port, queue,
-						     pp->queues[queue].ets_weight, false);
+			priv->qos->queue_sched_set(priv, port, queue,
+						   pp->queues[queue].ets_weight, false);
 		else
-			priv->r->qos_queue_sched_set(priv, port, queue, 1, true);
+			priv->qos->queue_sched_set(priv, port, queue, 1, true);
 
 		if (offload && (priv->red_ports & BIT_ULL(port)) && !pp->red.offloaded &&
 		    !pp->queue_red[queue].offloaded)
@@ -1334,7 +1655,7 @@ static int otto_tc_setup_qdisc_ets(struct otto_dsa_priv *priv, int port,
 	unsigned int band;
 	u32 child;
 
-	if (!priv->r->qos_queue_sched_set || qopt->parent != TC_H_ROOT)
+	if (!priv->qos->queue_sched_set || qopt->parent != TC_H_ROOT)
 		return -EOPNOTSUPP;
 
 	switch (qopt->command) {
@@ -1410,7 +1731,7 @@ static int otto_tc_setup_qdisc_red(struct otto_dsa_priv *priv, int port,
 	struct otto_dsa_red *red, *prev;
 	int queue = -1;
 
-	if (!priv->r->qos_red_set)
+	if (!priv->qos->red_set)
 		return -EOPNOTSUPP;
 
 	if (qopt->parent == TC_H_ROOT) {
@@ -1489,7 +1810,7 @@ static int otto_tc_setup_qdisc_tbf(struct otto_dsa_priv *priv, int port,
 	u32 max_size = 0;
 	int queue = -1;
 
-	if (!priv->r->tc_egress_shaper_set)
+	if (!priv->tc->egress_shaper_set)
 		return -EOPNOTSUPP;
 
 	if (qopt->parent == TC_H_ROOT) {
@@ -1520,7 +1841,7 @@ static int otto_tc_setup_qdisc_tbf(struct otto_dsa_priv *priv, int port,
 		else
 			tbf->rate_bytes_ps = rate->rate_bytes_ps;
 		max_size = qopt->replace_params.max_size;
-		tbf->burst = min(max_size, priv->r->tc_max_burst);
+		tbf->burst = min(max_size, priv->tc->max_burst);
 		break;
 	case TC_TBF_DESTROY:
 		if (prev->handle == qopt->handle) {
@@ -1590,3 +1911,25 @@ int otto_tc_port_setup_tc(struct dsa_switch *ds, int port, enum tc_setup_type ty
 		return -EOPNOTSUPP;
 	}
 }
+
+const struct otto_tc_cfg otto_tc_838x_cfg = {};
+
+const struct otto_tc_cfg otto_tc_839x_cfg = {};
+
+const struct otto_tc_cfg otto_tc_930x_cfg = {
+	.max_burst = U16_MAX - RTL930X_MAX_FRAME,
+	.sflow_ctrl = RTL930X_SFLOW_CTRL,
+
+	.egress_shaper_set = otto_tc_930x_egress_shaper_set,
+	.port_rate_police_add = otto_tc_930x_port_rate_police_add,
+	.port_rate_police_del = otto_tc_930x_port_rate_police_del,
+};
+
+const struct otto_tc_cfg otto_tc_931x_cfg = {
+	.max_burst = U16_MAX,
+	.sflow_ctrl = RTL931X_SFLOW_CTRL,
+
+	.egress_shaper_set = otto_tc_931x_egress_shaper_set,
+	.port_rate_police_add = otto_tc_931x_port_rate_police_add,
+	.port_rate_police_del = otto_tc_931x_port_rate_police_del,
+};

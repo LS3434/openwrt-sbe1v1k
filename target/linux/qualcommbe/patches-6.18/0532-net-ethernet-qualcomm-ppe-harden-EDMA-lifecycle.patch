@@ -146,7 +146,7 @@ Signed-off-by: JiaY-shi <shi05275@163.com>
  
  		/* Each Rx desc ring serves the PPE queues of one core (see
  		 * edma_cfg_rx_rps_hash_map()), so steer its interrupt to that
-@@ -512,35 +529,40 @@
+@@ -512,36 +529,41 @@
  	if (ret) {
  		pr_err("MISC IRQ:%d request failed\n",
  		       edma_ctx->intr_info.intr_misc);
@@ -185,6 +185,7 @@ Signed-off-by: JiaY-shi <shi05275@163.com>
 -rxdesc_irq_name_alloc_fail:
 -	for (i = 0; i < txcmpl->num_rings; i++) {
 -		synchronize_irq(edma_ctx->intr_info.intr_txcmpl[i]);
+-		irq_update_affinity_hint(edma_ctx->intr_info.intr_txcmpl[i], NULL);
 -		free_irq(edma_ctx->intr_info.intr_txcmpl[i],
 -			 (void *)&edma_ctx->txcmpl_rings[i]);
 -	}
@@ -196,6 +197,7 @@ Signed-off-by: JiaY-shi <shi05275@163.com>
 +
 +	while (tx_irqs) {
 +		tx_irqs--;
++		irq_update_affinity_hint(edma_ctx->intr_info.intr_txcmpl[tx_irqs], NULL);
 +		free_irq(edma_ctx->intr_info.intr_txcmpl[tx_irqs],
 +			 (void *)&edma_ctx->txcmpl_rings[tx_irqs]);
 +	}
