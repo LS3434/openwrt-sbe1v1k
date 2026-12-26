@@ -1,0 +1,28 @@
+#!/bin/sh
+# Cudy WR11000: performance defaults.
+#
+# - Packet steering on all CPUs (packet_steering '2') with 128 steering
+#   flows, so receive processing is spread over the four A53 cores.
+# - No irqbalance: the interrupts are placed by
+#   /etc/hotplug.d/ieee80211/42-ath12k-irq-affinity (Wi-Fi) and spread by
+#   the PPE hash (EDMA Rx rings), which irqbalance would move around.
+#
+# uci-defaults run on the first boot of every image, also after a
+# sysupgrade that keeps the configuration, so a manual change to these
+# options lasts until the next upgrade.
+. /lib/functions.sh
+
+[ "$(board_name)" = "cudy,wr11000" ] || exit 0
+
+if [ -f /etc/config/network ]; then
+	globals=$(uci -q show network | sed -n 's/^network\.\([^.=]*\)=globals$/\1/p' | head -n1)
+	if [ -z "$globals" ]; then
+		uci -q set network.globals=globals
+		globals=globals
+	fi
+	uci -q set "network.$globals.packet_steering=2"
+	uci -q set "network.$globals.steering_flows=128"
+	uci commit network
+fi
+
+exit 0

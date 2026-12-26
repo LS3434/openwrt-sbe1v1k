@@ -9,8 +9,27 @@
 ipq53xx_setup_interfaces()
 {
 	local board="$1"
+	local lan_mac wan_mac idx
 
 	case "$board" in
+	cudy,wr11000)
+		ucidef_set_interfaces_lan_wan "lan1 lan2 lan3" "wan"
+		# bdinfo 0xde00 holds the base MAC (vendor nss-dp: LAN = base,
+		# WAN = base + 1). The DSA ports would otherwise all inherit the
+		# conduit address, so give WAN its own. Read /dev/mtdN rather
+		# than mtd_get_mac_binary's /dev/mtdblockN, which makes the
+		# kernel log "MTD device 'bdinfo' is NAND, please consider
+		# using UBI block devices instead".
+		idx=$(find_mtd_index "bdinfo")
+		[ -n "$idx" ] && lan_mac=$(get_mac_binary "/dev/mtd$idx" 0xde00)
+		if [ -n "$lan_mac" ]; then
+			wan_mac=$(macaddr_add "$lan_mac" 1)
+			ucidef_set_network_device_mac "wan" "$wan_mac"
+			ucidef_set_interface_macaddr "lan" "$lan_mac"
+			ucidef_set_interface_macaddr "wan" "$wan_mac"
+			ucidef_set_label_macaddr "$lan_mac"
+		fi
+		;;
 	ubnt,u7-pro-xgs)
 		ucidef_set_interface_lan "lan"
 		;;
