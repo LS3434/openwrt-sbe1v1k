@@ -1,0 +1,80 @@
+From: =?UTF-8?q?=C5=81ukasz=20Szczur?= <lukasz2317@gmail.com>
+Subject: [PATCH] net: ethernet: qualcomm: ppe: wait for a PHY behind the QCA8386
+
+The PHYs of the QCA8386 package get their driver late, as they need clocks
+which come from the package itself and from UNIPHY0. If a PPE port attached
+such a PHY before that, phylib would use the generic driver, and the package
+would never be initialized.
+
+Defer probing until the PHY has its driver. Only check a PHY which is marked
+as being behind the switch ("qcom,switch-rate-match"), so that all other
+boards probe as before.
+
+Compile tested only.
+
+Assisted-by: Claude:claude-opus-5-6
+---
+--- a/drivers/net/ethernet/qualcomm/ppe/ppe_port.c
++++ b/drivers/net/ethernet/qualcomm/ppe/ppe_port.c
+@@ -7,6 +7,7 @@
+ 
+ #include <linux/clk.h>
+ #include <linux/of.h>
++#include <linux/of_mdio.h>
+ #include <linux/of_net.h>
+ #include <linux/pcs/pcs-qcom-ipq9574.h>
+ #include <linux/phylink.h>
+@@ -1413,6 +1414,34 @@
+ 				  XGMAC_MCF | XGMAC_CNTRST, XGMAC_CNTRST);
+ }
+ 
++/* A PHY of the QCA8386 package needs its own driver, which starts late: it
++ * waits for clocks from the package and from UNIPHY0. Attaching the PHY before
++ * that would give it the generic driver. Only checked for a PHY which is behind
++ * the switch of the package, so that other boards probe as before.
++ */
++static int ppe_port_phy_prepare(struct device_node *port_node)
++{
++	struct phy_device *phydev;
++	struct device_node *phy_np;
++	int ret = 0;
++
++	phy_np = of_parse_phandle(port_node, "phy-handle", 0);
++	if (!phy_np)
++		return 0;
++
++	if (of_property_read_bool(phy_np, "qcom,switch-rate-match")) {
++		phydev = of_phy_find_device(phy_np);
++		if (!phydev || !device_is_bound(&phydev->mdio.dev))
++			ret = -EPROBE_DEFER;
++		if (phydev)
++			put_device(&phydev->mdio.dev);
++	}
++
++	of_node_put(phy_np);
++
++	return ret;
++}
++
+ /**
+  * ppe_port_mac_prepare() - Resolve PPE port MAC addresses before HW setup
+  * @ppe_dev: PPE device
+@@ -1421,6 +1450,9 @@
+  * an unavailable provider defers probing; missing or invalid addresses keep
+  * the random MAC fallback in edma_port_setup().
+  *
++ * A PHY behind the QCA8386 switch defers probing too, see
++ * ppe_port_phy_prepare().
++ *
+  * Return: 0 if probing may continue or -EPROBE_DEFER if a provider is pending.
+  */
+ int ppe_port_mac_prepare(struct ppe_device *ppe_dev)
+@@ -1436,6 +1468,8 @@
+ 
+ 	for_each_available_child_of_node(ports_node, port_node) {
+ 		ret = of_get_mac_address(port_node, mac_addr);
++		if (ret != -EPROBE_DEFER)
++			ret = ppe_port_phy_prepare(port_node);
+ 		if (ret == -EPROBE_DEFER) {
+ 			of_node_put(port_node);
+ 			of_node_put(ports_node);
