@@ -1,0 +1,56 @@
+From: =?UTF-8?q?=C5=81ukasz=20Szczur?= <lukasz2317@gmail.com>
+Subject: [PATCH] net: ethernet: qualcomm: ppe: use the L3 interface of the DSA VLAN
+
+With a tag_8021q switch that uses a single 802.1Q tag and has no VLAN
+filtering, flows took the L3 interface of the conduit's PPE port. On the
+Cudy WR11000 and similar IPQ53xx boards LAN and WAN are ports of the same
+switch on one PPE port, so both used the same L3 interface. It holds one
+MAC address: every new flow direction replaced the address of the other
+one.
+
+Each DSA VLAN already gets a VSI and an L3 interface from ppe_ft_vlan_get().
+Use that one for ingress and egress, as is already done for VLAN-aware
+bridges and for service tags, and do not bind the conduit's port to an L3
+interface.
+
+Jun-Hyuk Kim did the same for the flow engine by Kamil Bienkiewicz and
+measured about 2 Gbit/s with it on the Xiaomi BE6500, which has the same
+switch. This version for JiaY-shi's flow engine is compile tested only.
+
+Link: https://github.com/junkim0215/openwrt/tree/be6500-hwoffload
+---
+--- a/drivers/net/ethernet/qualcomm/ppe/ppe_flowtable.c
++++ b/drivers/net/ethernet/qualcomm/ppe/ppe_flowtable.c
+@@ -2841,8 +2841,11 @@ static int ppe_ft_flow_replace(struct ppe_flowtable *ft,
+ 	}
+ 
+ 	if (data.ingress_dsa) {
+-		int l3_if = (data.ingress_vlan_aware || data.ingress_svid >= 0) ?
+-			ppe_ft_vlan_l3_if(ft, flow->vlan) : iport;
++		/* Always the L3 interface of the DSA VLAN, never the one of the
++		 * conduit's port: a LAN bridge and a standalone WAN port can
++		 * share the conduit, and each has its own router MAC.
++		 */
++		int l3_if = ppe_ft_vlan_l3_if(ft, flow->vlan);
+ 
+ 		flow->ingress_my_mac = ppe_ft_my_mac_get(ft, data.eth.ingress);
+ 		if (flow->ingress_my_mac < 0) {
+@@ -2858,8 +2861,7 @@ static int ppe_ft_flow_replace(struct ppe_flowtable *ft,
+ 		if (ret)
+ 			goto err_vlan;
+ 		/* Prefer the VLAN VSI's L3 identity to the shared conduit. */
+-		ret = ppe_port_l3_if_set(ft->ppe_dev, iport,
+-					 l3_if == iport ? iport : -1);
++		ret = ppe_port_l3_if_set(ft->ppe_dev, iport, -1);
+ 		if (ret)
+ 			goto err_vlan;
+ 		flow->entry.src_l3_if_valid = true;
+@@ -2870,7 +2872,7 @@ static int ppe_ft_flow_replace(struct ppe_flowtable *ft,
+ 			ppe_ft_vp_l3_if(ft, flow->ivp) : iport;
+ 	}
+ 
+-	if (flow->egress_vlan_aware || flow->egress_svid >= 0) {
++	if (flow->egress_dev) {
+ 		flow->egress_vlan = ppe_ft_vlan_get(ft, nh.port, nh.vid,
+ 						    flow->egress_svid,
+ 						    odev->mtu, true);
