@@ -159,7 +159,8 @@ make -j$(nproc)
 ## Credits
 
 - **[r33bnet](https://github.com/r33bnet)** wrote the WR11000 port: device tree,
-  installation, clock, flash and memory fixes, and the ath12k fixes 921 to 926.
+  installation, clock, flash and memory fixes (0609, 0618), and the ath12k fixes
+  921 to 926.
 - **[louij2](https://github.com/louij2/linksys-spnmx57-openwrt)** published the
   QCA8386 switch driver and PHY patches, made for the Linksys SPNMX57
   (OpenWrt PR #25902).
