@@ -7,9 +7,9 @@ based on `wifi-offload`, merged with OpenWrt main of 26 December 2026 (kernel
 
 > [!WARNING]
 > **Nothing on this branch has run on a router yet.** All patches apply, and
-> the changed drivers and the device trees compile. No complete image has been
-> built. Make a full backup of the flash first, above all of `0:ART`. Do not
-> flash a WR11000 without a serial console.
+> the changed drivers and the device trees compile. A complete image has been
+> built for the Mercusys MR47BE v2 only. Make a full backup of the flash first,
+> above all of `0:ART`. Do not flash a WR11000 without a serial console.
 >
 > For the SBE1V1K, use the tested `wifi-offload` branch.
 
