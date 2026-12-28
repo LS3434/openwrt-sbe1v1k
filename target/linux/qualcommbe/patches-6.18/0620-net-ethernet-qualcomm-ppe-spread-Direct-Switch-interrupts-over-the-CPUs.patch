@@ -1,0 +1,51 @@
+From: Łukasz Szczur <lukasz2317@gmail.com>
+Date: Mon, 28 Dec 2026 15:00:00 +0100
+Subject: [PATCH] net: ethernet: qualcomm: ppe: spread Direct Switch interrupts
+ over the CPUs
+
+The EDMA ring interrupts are spread over the CPUs, but those of the
+Direct Switch rings all stay on CPU 0. Give the rings of each radio
+their own CPU.
+
+Signed-off-by: Łukasz Szczur <lukasz2317@gmail.com>
+---
+--- a/drivers/net/ethernet/qualcomm/ppe/ppe_ds.c
++++ b/drivers/net/ethernet/qualcomm/ppe/ppe_ds.c
+@@ -575,8 +575,10 @@
+ 	unsigned int rx = ds->cfg.ppe2tcl_count, tx = ds->cfg.reo2ppe_count;
+ 	int i;
+ 
+-	for (i = 0; i < ds->requested_irqs; i++)
++	for (i = 0; i < ds->requested_irqs; i++) {
++		irq_update_affinity_hint(ds->provider->irqs[ds->ring - 1][i], NULL);
+ 		free_irq(ds->provider->irqs[ds->ring - 1][i], ds);
++	}
+ 	if (ds->napi_dev) {
+ 		netif_napi_del(&ds->napi);
+ 		free_netdev(ds->napi_dev);
+@@ -603,6 +605,7 @@
+ 	struct device *dev;
+ 	unsigned long flags;
+ 	int node, i, ret = -ENODEV;
++	unsigned int cpu;
+ 
+ 	if (!cfg || !cfg->wlan_dev || !cfg->ops || !cfg->ops->set_start_indices ||
+ 	    !cfg->ops->get_tcl_cons ||
+@@ -684,12 +687,17 @@
+ 	ret = cfg->ops->set_start_indices(cfg->priv, ds->rx_prod, ds->tx_cons);
+ 	if (ret)
+ 		goto free_ds;
++	/* Give each radio its own CPU instead of leaving all of them on CPU 0 */
++	cpu = num_online_cpus() > 1 ? 1 + node % (num_online_cpus() - 1) : 0;
++	cpu = cpumask_local_spread(cpu, NUMA_NO_NODE);
+ 	for (i = 0; i < PPE_DS_IRQ_COUNT; i++) {
+ 		ret = request_irq(provider->irqs[node][i], ppe_ds_interrupt, 0,
+ 				  "qcom-ppe-ds", ds);
+ 		if (ret)
+ 			goto free_ds;
+ 		ds->requested_irqs++;
++
++		irq_set_affinity_and_hint(provider->irqs[node][i], cpumask_of(cpu));
+ 	}
+ 	spin_lock_irqsave(&ppe_ds_fault_lock, flags);
+ 	provider->nodes[node] = ds;
