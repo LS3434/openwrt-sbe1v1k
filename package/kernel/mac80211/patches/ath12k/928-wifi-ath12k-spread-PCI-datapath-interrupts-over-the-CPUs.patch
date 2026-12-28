@@ -1,0 +1,102 @@
+From: Christopher Griffin <christophergriffin05@gmail.com>
+Date: Tue, 24 Nov 2026 18:35:49 +0800
+Subject: [PATCH] wifi: ath12k: spread PCI datapath interrupts over the CPUs
+
+All datapath MSI vectors of all radios are handled on CPU 0. Now that
+the PCIe controller driver supports MSI affinity, give each REO
+destination ring its own CPU and spread the TX completion rings.
+
+Groups that share a vector with an earlier group follow it. Boards with
+a single MSI vector, or without MSI affinity, are left as they are.
+
+Link: https://github.com/openwrt/openwrt/pull/26707
+Signed-off-by: Christopher Griffin <christophergriffin05@gmail.com>
+Signed-off-by: ViKing <viking.yfy@qq.com>
+[Direct Switch recycles the buffers of a radio in group 0, so start each
+ radio on a different CPU. Otherwise all radios share CPU 1.]
+Signed-off-by: Łukasz Szczur <lukasz2317@gmail.com>
+---
+--- a/drivers/net/wireless/ath/ath12k/pci.c
++++ b/drivers/net/wireless/ath/ath12k/pci.c
+@@ -317,13 +317,19 @@
+ 
+ static void ath12k_pci_free_ext_irq(struct ath12k_base *ab)
+ {
++	struct ath12k_pci *ab_pci = ath12k_pci_priv(ab);
+ 	int i, j;
+ 
+ 	for (i = 0; i < ATH12K_EXT_IRQ_GRP_NUM_MAX; i++) {
+ 		struct ath12k_ext_irq_grp *irq_grp = &ab->ext_irq_grp[i];
+ 
+-		for (j = 0; j < irq_grp->num_irq; j++)
+-			free_irq(ab->irq_num[irq_grp->irqs[j]], irq_grp);
++		for (j = 0; j < irq_grp->num_irq; j++) {
++			int irq = ab->irq_num[irq_grp->irqs[j]];
++
++			if (test_bit(ATH12K_PCI_FLAG_MULTI_MSI_VECTORS, &ab_pci->flags))
++				irq_update_affinity_hint(irq, NULL);
++			free_irq(irq, irq_grp);
++		}
+ 
+ 		netif_napi_del(&irq_grp->napi);
+ 		free_netdev(irq_grp->napi_ndev);
+@@ -539,6 +545,39 @@
+ 	return IRQ_HANDLED;
+ }
+ 
++static void ath12k_pci_ext_irq_set_affinity(struct ath12k_base *ab,
++					    int grp_id, int irq)
++{
++	const struct ath12k_hw_ring_mask *ring_mask = ab->hw_params->ring_mask;
++	struct ath12k_pci *ab_pci = ath12k_pci_priv(ab);
++	unsigned int num_cpus = num_online_cpus();
++	unsigned int cpu;
++
++	if (num_cpus < 2 || !irq_can_set_affinity(irq))
++		return;
++
++	if (ring_mask->rx[grp_id]) {
++		/* The hardware hashes received frames over the REO destination
++		 * rings, so give each ring its own CPU.
++		 */
++		cpu = __ffs(ring_mask->rx[grp_id]);
++	} else if (ring_mask->tx[grp_id]) {
++		/* Direct Switch recycles all buffers of a radio in group 0,
++		 * which also serves the first TX completion ring. Start each
++		 * radio on a different CPU, and leave out CPU 0, which takes
++		 * the PCIe controller interrupts. The PCI domain is used as
++		 * device_id is not assigned yet.
++		 */
++		cpu = 1 + pci_domain_nr(ab_pci->pdev->bus) % (num_cpus - 1);
++		cpu += __ffs(ring_mask->tx[grp_id]);
++	} else {
++		return;
++	}
++
++	cpu = cpumask_local_spread(cpu % num_cpus, dev_to_node(ab->dev));
++	irq_set_affinity_and_hint(irq, cpumask_of(cpu));
++}
++
+ static int ath12k_pci_ext_irq_config(struct ath12k_base *ab)
+ {
+ 	struct ath12k_pci *ab_pci = ath12k_pci_priv(ab);
+@@ -615,6 +654,19 @@
+ 		ath12k_pci_ext_grp_disable(irq_grp);
+ 	}
+ 
++	/* Groups past the number of vectors share a vector with an earlier
++	 * group and follow it. Place the vectors only once all are requested,
++	 * so that the error path has no hints to clear.
++	 */
++	if (test_bit(ATH12K_PCI_FLAG_MULTI_MSI_VECTORS, &ab_pci->flags)) {
++		for (i = 0; i < min(num_vectors, ATH12K_EXT_IRQ_GRP_NUM_MAX); i++) {
++			irq_grp = &ab->ext_irq_grp[i];
++			if (irq_grp->num_irq)
++				ath12k_pci_ext_irq_set_affinity(ab, i,
++								ab->irq_num[irq_grp->irqs[0]]);
++		}
++	}
++
+ 	return 0;
+ 
+ fail_request:
