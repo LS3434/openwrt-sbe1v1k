@@ -16,6 +16,9 @@ case "$FIRMWARE" in
 	gl.inet,gl-be9300)
 		caldata_extract_mmc "0:ART" 0x1000 0x20000
 		;;
+	mercusys,mr47be-v2)
+		caldata_extract "0:art" 0x1000 0xf800
+		;;
 	xiaomi,be6500)
 		caldata_extract "0:ART" 0x1000 0x20000
 		;;
@@ -32,6 +35,9 @@ case "$FIRMWARE" in
 	gl.inet,gl-be9300)
 		# The dual-MAC QCN9274 calibration block covers both 5 and 6 GHz.
 		caldata_extract_mmc "0:ART" 0x58800 0x27800
+		;;
+	mercusys,mr47be-v2)
+		caldata_extract "0:art" 0x58800 0x27800
 		;;
 	xiaomi,be6500)
 		caldata_extract "0:ART" 0x26800 0x2d000

@@ -162,9 +162,9 @@ define Device/glinet_gl-be9300
 endef
 TARGET_DEVICES += glinet_gl-be9300
 
-# UBI for the second stock slot (rootfs_1), in the layout the Xiaomi U-Boot
+# UBI for one slot of routers with two of them, in the layout their stock U-Boot
 # expects: 0 = kernel (FIT), 1 = ubi_rootfs (squashfs), 2 = rootfs_data.
-define Build/xiaomi-be6500-ubi
+define Build/two-slot-ubi
 	rm -f $@.ubicfg $@.ubi
 	rootsize="$$(( ( $$(stat -c%s $(IMAGE_ROOTFS)) + 1023 ) / 1024 * 1024 ))"; \
 	printf '%s\n' \
@@ -182,6 +182,38 @@ define Build/xiaomi-be6500-ubi
 	rm -f $@.ubicfg $@.ubi
 endef
 
+define Device/mercusys_mr47be-v2
+	$(call Device/FitImageLzma)
+	DEVICE_VENDOR := Mercusys
+	DEVICE_MODEL := MR47BE
+	DEVICE_VARIANT := v2
+	DEVICE_DTS := ipq5332-mercusys-mr47be-v2
+	DEVICE_DTS_CONFIG := config@mi01.6
+	SOC := ipq5332
+	DEVICE_PACKAGES := kmod-ath12k ath12k-firmware-ipq5332 \
+		ath12k-firmware-qcn9274 kmod-qrtr-smd
+	BLOCKSIZE := 128k
+	PAGESIZE := 2048
+	SUBPAGESIZE := 2048
+	VID_HDR_OFFSET := 2048
+	# One slot (rootfs or rootfs_1) is 0x34c0000. The rest is for bad blocks.
+	IMAGE_SIZE := 52544k
+	IMAGES := factory.ubi sysupgrade.bin
+	IMAGE/factory.ubi := two-slot-ubi | check-size
+	IMAGE/sysupgrade.bin := sysupgrade-tar | append-metadata
+endef
+TARGET_DEVICES += mercusys_mr47be-v2
+
+# The same router with the WAN on the second link between switch and SoC, see
+# cudy_wr11000-wan-link.
+define Device/mercusys_mr47be-v2-wan-link
+	$(call Device/mercusys_mr47be-v2)
+	DEVICE_VARIANT := v2 (separate WAN link, experimental)
+	DEVICE_DTS := ipq5332-mercusys-mr47be-v2-wan-link
+	SUPPORTED_DEVICES += mercusys,mr47be-v2
+endef
+TARGET_DEVICES += mercusys_mr47be-v2-wan-link
+
 define Device/xiaomi_be6500
 	$(call Device/FitImageLzma)
 	DEVICE_VENDOR := Xiaomi
@@ -197,7 +229,7 @@ define Device/xiaomi_be6500
 	# rootfs_1 (mtd20), 0x2a00000
 	IMAGE_SIZE := 43008k
 	IMAGES := factory.ubi sysupgrade.bin
-	IMAGE/factory.ubi := xiaomi-be6500-ubi | check-size
+	IMAGE/factory.ubi := two-slot-ubi | check-size
 	IMAGE/sysupgrade.bin := sysupgrade-tar | append-metadata
 endef
 TARGET_DEVICES += xiaomi_be6500

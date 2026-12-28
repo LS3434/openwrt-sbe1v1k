@@ -1,0 +1,49 @@
+From: =?UTF-8?q?=C5=81ukasz=20Szczur?= <lukasz2317@gmail.com>
+Date: Mon, 28 Dec 2026 09:00:00 +0100
+Subject: [PATCH] soc: qcom: mdt_loader: pass the split .mdt unchanged on the
+ Mercusys MR47BE v2
+
+The metadata for the secure firmware loader is packed: the hash segment is
+moved right behind the ELF header. In the 1.1 firmware for the IPQ5332 radio
+the hash segment is at offset 0x1000, and the boot chain of the Mercusys
+MR47BE v2 refuses the packed form. Pass the file as it is there, as the
+vendor kernel does.
+
+From the port at https://github.com/LycorisWave/openwrt-mr47be-v2, where this
+is patch 2090 and applies to all IPQ5332 boards. Limited to this board here,
+because the others already start their firmware without it.
+
+Signed-off-by: Łukasz Szczur <lukasz2317@gmail.com>
+---
+--- a/drivers/soc/qcom/mdt_loader.c
++++ b/drivers/soc/qcom/mdt_loader.c
+@@ -13,6 +13,7 @@
+ #include <linux/firmware.h>
+ #include <linux/kernel.h>
+ #include <linux/module.h>
++#include <linux/of.h>
+ #include <linux/firmware/qcom/qcom_scm.h>
+ #include <linux/sizes.h>
+ #include <linux/slab.h>
+@@ -236,6 +237,21 @@
+ 	ehdr_size = phdrs[0].p_filesz;
+ 	hash_size = phdrs[hash_segment].p_filesz;
+ 
++	/*
++	 * The boot chain of this board wants the split .mdt as it is, with the
++	 * hash segment at its own offset. Limited to it, because other IPQ5332
++	 * boards start their firmware with the packed metadata below.
++	 */
++	if (of_machine_is_compatible("mercusys,mr47be-v2") &&
++	    phdrs[hash_segment].p_offset + hash_size == fw->size) {
++		data = kmemdup(fw->data, fw->size, GFP_KERNEL);
++		if (!data)
++			return ERR_PTR(-ENOMEM);
++
++		*data_len = fw->size;
++		return data;
++	}
++
+ 	data = kmalloc(ehdr_size + hash_size, GFP_KERNEL);
+ 	if (!data)
+ 		return ERR_PTR(-ENOMEM);

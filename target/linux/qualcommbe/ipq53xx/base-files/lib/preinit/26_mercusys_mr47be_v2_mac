@@ -1,0 +1,39 @@
+# Mercusys MR47BE v2: the MAC address is in a file on the UBI partition tp_data.
+# Copy it to /tmp for board.d/02_network and the Wi-Fi hotplug script. The
+# partition is read-only and detached again.
+# shellcheck disable=SC2046 # mknod needs the major and minor as two words
+
+mr47be_v2_copy_mac() {
+	local mtd dev d vol
+
+	[ "$(board_name)" = "mercusys,mr47be-v2" ] || return 0
+
+	mtd=$(find_mtd_index tp_data)
+	[ -n "$mtd" ] || return 0
+	ubiattach -m "$mtd" >/dev/null 2>&1 || return 0
+
+	for d in /sys/class/ubi/ubi*; do
+		[ "$(cat "$d/mtd_num" 2>/dev/null)" = "$mtd" ] && dev=${d##*/}
+	done
+
+	if [ -n "$dev" ]; then
+		for d in /sys/class/ubi/"$dev"_*; do
+			[ "$(cat "$d/name" 2>/dev/null)" = tp_data ] && vol=${d##*/}
+		done
+	fi
+
+	if [ -n "$vol" ]; then
+		[ -c "/dev/$vol" ] ||
+			mknod "/dev/$vol" c $(sed 's/:/ /' "/sys/class/ubi/$vol/dev")
+		mkdir -p /tmp/tp_data /tmp/tp_data_mnt
+		if mount -t ubifs -o ro "/dev/$vol" /tmp/tp_data_mnt 2>/dev/null; then
+			cp /tmp/tp_data_mnt/default-mac /tmp/tp_data/ 2>/dev/null
+			umount /tmp/tp_data_mnt
+		fi
+		rmdir /tmp/tp_data_mnt
+	fi
+
+	ubidetach -m "$mtd" >/dev/null 2>&1
+}
+
+boot_hook_add preinit_main mr47be_v2_copy_mac

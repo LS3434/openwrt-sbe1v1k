@@ -1,0 +1,45 @@
+#!/bin/sh
+#
+# Mercusys MR47BE v2: MAC addresses of the radios, from the base address:
+#   radio0  2.4 GHz  base + 2
+#   radio1  5 GHz    base + 3
+#   radio2  6 GHz    base + 4, locally administered
+# LAN is base and WAN is base + 1 (board.d/02_network). Runs after 10-wifi-detect
+# and only fills in radios that have no address yet.
+
+[ "$ACTION" = add ] || exit 0
+
+. /lib/functions.sh
+. /lib/functions/system.sh
+
+[ "$(board_name)" = "mercusys,mr47be-v2" ] || exit 0
+
+base=$(get_mac_binary /tmp/tp_data/default-mac 0)
+[ -n "$base" ] || exit 0
+
+case "$DEVPATH" in
+*c000000.wifi*)
+	macaddr_add "$base" 2 > "/sys$DEVPATH/macaddress"
+	;;
+*0001:01:00.0*)
+	macaddr_add "$base" 3 > "/sys$DEVPATH/macaddress"
+	;;
+esac
+
+changed=0
+for dev in $(uci -q show wireless | sed -n "s/^wireless\.\([^.]*\)=wifi-device$/\1/p"); do
+	[ -n "$(uci -q get "wireless.$dev.macaddr_base")" ] && continue
+
+	case "$(uci -q get "wireless.$dev.radio")" in
+	1) mac=$(macaddr_add "$base" 3) ;;
+	2) mac=$(macaddr_setbit_la "$(macaddr_add "$base" 4)") ;;
+	*) continue ;;
+	esac
+
+	uci set "wireless.$dev.macaddr_base=$mac"
+	changed=1
+done
+
+[ "$changed" = 1 ] && uci commit wireless
+
+exit 0

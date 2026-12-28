@@ -136,6 +136,15 @@ platform_do_upgrade() {
 		platform_check_image "$1" || exit 1
 		emmc_do_upgrade "$1" || exit 1
 		;;
+	mercusys,mr47be-v2)
+		# Write to the slot that is running. The other one, usually with
+		# the stock firmware, is left alone.
+		CI_UBIPART="rootfs"
+		grep -q 'ubi\.mtd=rootfs_1' /proc/cmdline && CI_UBIPART="rootfs_1"
+		CI_KERNPART="kernel"
+		CI_ROOTPART="ubi_rootfs"
+		nand_do_upgrade "$1"
+		;;
 	xiaomi,be6500)
 		# OpenWrt lives only in the second slot (rootfs_1). The stock
 		# slot (rootfs) is never attached or written.
@@ -160,6 +169,7 @@ platform_check_image() {
 
 	case "$(board_name)" in
 	cudy,wr11000|\
+	mercusys,mr47be-v2|\
 	xiaomi,be6500)
 		return 0
 		;;
