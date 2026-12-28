@@ -14,9 +14,15 @@ Package/ath12k-firmware-qcn9274 = $(call Package/firmware-default,QCN9274 ath12k
 define Package/ath12k-firmware-qcn9274/install
 	$(INSTALL_DIR) $(1)/lib/firmware/ath12k/QCN9274/hw2.0
 	$(INSTALL_DATA) \
-		$(PKG_BUILD_DIR)/ath12k/QCN9274/hw2.0/* $(1)/lib/firmware/ath12k/QCN9274/hw2.0/
+		$(PKG_BUILD_DIR)/ath12k/QCN9274/hw2.0/board-2.bin \
+		$(PKG_BUILD_DIR)/ath12k/QCN9274/hw2.0/Notice.txt \
+		$(1)/lib/firmware/ath12k/QCN9274/hw2.0/
 	$(INSTALL_DATA) \
-		$(CURDIR)/files/QCN9274/hw2.0/firmware-2.bin \
+		$(PKG_BUILD_DIR)/dd-wrt/ath12k/QCN9274/hw2.0/firmware-2.bin \
 		$(1)/lib/firmware/ath12k/QCN9274/hw2.0/firmware-2.bin
+	$(INSTALL_DIR) $(1)/usr/share/licenses/ath12k-firmware-qcn9274
+	$(INSTALL_DATA) \
+		$(PKG_BUILD_DIR)/LICENSES/LICENSE.qca-firmware \
+		$(1)/usr/share/licenses/ath12k-firmware-qcn9274/
 endef
 $(eval $(call BuildPackage,ath12k-firmware-qcn9274))
