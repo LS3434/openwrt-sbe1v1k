@@ -183,11 +183,11 @@ Next steps:
 3. Try the image with the separate WAN link.
 4. Then Direct Switch.
 
-## Two fixes for all routers
+## Changes for all routers
 
 These are also for the SBE1V1K, and will move to `wifi-offload` once they are
-tested there. Both are from [VIKINGYFY's tree](https://github.com/VIKINGYFY/immortalwrt),
-adapted to this one.
+tested there. 0619, 927 and 611 are from
+[VIKINGYFY's tree](https://github.com/VIKINGYFY/immortalwrt), adapted to this one.
 
 - **0619:** the PPE hands the packets that open and close a TCP connection to the
   CPU. Before, it forwarded them itself, and closed connections stayed in the
@@ -196,6 +196,10 @@ adapted to this one.
   Switch is counted for the client, with the right receive rate. Before, `iw`
   could show 6 Mbit/s. Clients that use several links at once (MLO) are not
   included, they do not use Direct Switch.
+- **ath12k 928 and 0620:** the interrupts of the Wi-Fi radios and of Direct Switch
+  are spread over the CPU cores, with a different core for each radio. Before, all
+  of them ran on core 0. The same placement, set by hand, ran on the SBE1V1K
+  during a speed test on 5 GHz. The patches themselves have not run on a router.
 
 To test, run an upload from a phone on 5 or 6 GHz and look at `rx bytes` and
 `rx bitrate`, then open and close many web pages:
@@ -204,6 +208,7 @@ To test, run an upload from a phone on 5 or 6 GHz and look at `rx bytes` and
 iw dev                                             # names of the interfaces
 iw dev phy0.1-ap0 station dump | grep -E 'Station|rx (bytes|bitrate)'
 grep -c HW_OFFLOAD /proc/net/nf_conntrack          # should fall again soon
+grep -E 'DP_EXT_IRQ|qcom-ppe-ds' /proc/interrupts  # not only in the CPU0 column
 ```
 
 ## Offload usage in LuCI
@@ -239,6 +244,7 @@ make -j$(nproc)
   hardware of the Mercusys MR47BE v2. The loader fix (2002) is from LycorisWave.
 - **[VIKINGYFY](https://github.com/VIKINGYFY/immortalwrt)** wrote the TCP fix (0619)
   and the Direct Switch receive counters (927 and 611).
+- **Christopher Griffin** wrote the patch that spreads the Wi-Fi interrupts (928).
 - **George Moussalem** wrote the ECC default (0615).
 - **Kamil Bienkiewicz** wrote the checksum fallback (0600).
 - **[JiaY-shi](https://github.com/JiaY-shi)** wrote the IPQ53xx support this
