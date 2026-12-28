@@ -2,7 +2,7 @@
 
 > [!IMPORTANT]
 > This is the `ipq53xx` branch, where support for the Cudy WR11000, the Xiaomi
-> BE6500 and other IPQ53xx routers is being prepared. It has not run on any
+> BE6500, the Mercusys MR47BE v2 and other IPQ53xx routers is being prepared. It has not run on any
 > router yet. See [IPQ53XX.md](IPQ53XX.md). For the SBE1V1K, use the
 > `wifi-offload` branch.
 

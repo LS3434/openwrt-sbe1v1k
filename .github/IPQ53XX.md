@@ -1,8 +1,9 @@
 # IPQ53xx routers: work in progress
 
 The `ipq53xx` branch is for bringing hardware offload to IPQ53xx routers,
-starting with the Cudy WR11000 and the Xiaomi BE6500. It is based on `wifi-offload`, merged with
-OpenWrt main of 26 December 2026 (kernel 6.18.68). The SBE1V1K is still in it.
+starting with the Cudy WR11000, the Xiaomi BE6500 and the Mercusys MR47BE v2. It is
+based on `wifi-offload`, merged with OpenWrt main of 26 December 2026 (kernel
+6.18.68). The SBE1V1K is still in it.
 
 > [!WARNING]
 > **Nothing on this branch has run on a router yet.** All patches apply, and
@@ -18,6 +19,7 @@ OpenWrt main of 26 December 2026 (kernel 6.18.68). The SBE1V1K is still in it.
 |---|---|
 | Cudy WR11000 | New on this branch, ported from r33bnet's tree, not tested here |
 | Xiaomi BE6500 (RN02) | New on this branch, ported from Jun-Hyuk Kim's tree, not tested here |
+| Mercusys MR47BE v2 | New on this branch, wired ports only for now, not tested here |
 | GL.iNet GL-BE6500, GL-BE9300 | From JiaY-shi's branch, not tested here |
 | Ubiquiti U7 Pro XGS | From JiaY-shi's branch, not tested here |
 
@@ -77,10 +79,43 @@ What differs here:
 
 Keep 2.4 GHz at 20 MHz. He reports that 40 MHz can crash the radio firmware.
 
-## Hardware offload on the WR11000 and the Xiaomi BE6500
+## Mercusys MR47BE v2
 
-The code for wired NAT and PPPoE is in, but **it has never run**. On both
-routers LAN and WAN are ports of the same switch, and share one 2.5 Gbit/s link
+IPQ5322, 1 GB RAM, 128 MB flash, four 2.5G ports, 2.4, 5 and 6 GHz. Only for
+**v2** (`Ver: 2.x` on the label). The v1 is an IPQ95xx router with other hardware.
+
+The hardware details are from two community ports, which run on real routers:
+[circassion](https://github.com/circassion/openwrt-mr47be-v2) and
+[LycorisWave](https://github.com/LycorisWave/openwrt-mr47be-v2). The switch and
+the PPE are set up as on the two routers above, because those ports have no
+hardware offload.
+
+**Wi-Fi does not work yet.** It needs files from the stock firmware of the router,
+which are not in this tree:
+
+- the 1.1 firmware for the 2.4 GHz radio. This board does not start version 1.6
+  from the `ath12k-firmware-ipq5332` package (LycorisWave).
+- the board data `bdwlan.b12` (2.4 GHz) and `bdwlan.b1015` (5 and 6 GHz).
+
+Installation:
+
+1. Install LycorisWave's build with his installer. It goes to the slot that is not
+   in use, and the stock firmware stays in the other one.
+2. Back up all partitions over SSH, above all `0:art` and `tp_data`. They hold the
+   calibration and the MAC addresses of this one router.
+3. Install the `squashfs-sysupgrade.bin` from this branch, without keeping the
+   settings. It replaces the slot that is running.
+
+To go back to the stock firmware, set the other slot with
+`fw_setenv tp_boot_idx 0` (or `1`) and reboot.
+
+The two ports disagree on the order of the LAN sockets. This one follows
+circassion: LAN1 is switch port 4, LAN2 port 3, LAN3 port 2.
+
+## Hardware offload on routers with the QCA8386
+
+The code for wired NAT and PPPoE is in, but **it has never run**. On all
+three routers LAN and WAN are ports of the same switch, and share one 2.5 Gbit/s link
 to the SoC. That needed:
 
 - **VLAN tags from the switch** (`tag_8021q`), set in the device trees.
@@ -108,10 +143,10 @@ the SBE1V1K does. PPPoE on a VLAN takes the same path there as on the SBE1V1K.
 
 ### Separate WAN link (experimental)
 
-The WR11000 and the Xiaomi BE6500 have a second 2.5 Gbit/s link from the switch
-to the SoC, and their stock firmware uses it. To use it here, pick **Cudy WR11000**
-or **Xiaomi BE6500** with **(separate WAN link, experimental)** in
-`make menuconfig`. **It has never run either.**
+All three routers with this switch have a second 2.5 Gbit/s link from the switch
+to the SoC, and their stock firmware uses it. To use it here, pick **Cudy WR11000**,
+**Xiaomi BE6500** or **Mercusys MR47BE v2** with **(separate WAN link,
+experimental)** in `make menuconfig`. **It has never run either.**
 
 The switch then passes the WAN jack through to PPE port 2 without a tag of its
 own, and `wan` is a port of the PPE, as on the SBE1V1K:
@@ -168,6 +203,9 @@ make -j$(nproc)
   added the VLAN tags to the QCA8386 driver, found the settings of the switch by
   measuring on a Xiaomi BE6500, and wrote 0610 to 0612 and 2001-02. The Xiaomi
   BE6500 port is his too.
+- **[circassion](https://github.com/circassion/openwrt-mr47be-v2)** and
+  **[LycorisWave](https://github.com/LycorisWave/openwrt-mr47be-v2)** worked out the
+  hardware of the Mercusys MR47BE v2. The loader fix (2002) is from LycorisWave.
 - **George Moussalem** wrote the ECC default (0615).
 - **Kamil Bienkiewicz** wrote the checksum fallback (0600).
 - **[JiaY-shi](https://github.com/JiaY-shi)** wrote the IPQ53xx support this
