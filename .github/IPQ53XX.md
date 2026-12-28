@@ -200,6 +200,8 @@ tested there. 0619, 927 and 611 are from
   are spread over the CPU cores, with a different core for each radio. Before, all
   of them ran on core 0. The same placement, set by hand, ran on the SBE1V1K
   during a speed test on 5 GHz. The patches themselves have not run on a router.
+  On IPQ53xx, JiaY-shi's `40-smp-affinity` script runs later and keeps the PCIe
+  radio on cores 2 and 3, as he set it up, so there only 0620 has an effect.
 
 To test, run an upload from a phone on 5 or 6 GHz and look at `rx bytes` and
 `rx bitrate`, then open and close many web pages:
@@ -209,6 +211,29 @@ iw dev                                             # names of the interfaces
 iw dev phy0.1-ap0 station dump | grep -E 'Station|rx (bytes|bitrate)'
 grep -c HW_OFFLOAD /proc/net/nf_conntrack          # should fall again soon
 grep -E 'DP_EXT_IRQ|qcom-ppe-ds' /proc/interrupts  # not only in the CPU0 column
+```
+
+## New from JiaY-shi (28 December 2026)
+
+The new commits of his `flint3e-support` branch are included:
+
+- **0546 and 0547:** Direct Switch traffic from Wi-Fi clients that ends up at the
+  CPU is counted on the network interface. The totals for each virtual port are
+  in `direct_switch`, see below. Written for IPQ53xx, not checked on the SBE1V1K.
+- **0550 to 0559 (`crypto-safexcel`) and 2000-22:** the crypto engine of the
+  IPQ53xx. It can speed up IPsec, but not WireGuard. The module is not selected by
+  default here: `make menuconfig` → Kernel modules → Cryptographic API modules →
+  `kmod-crypto-hw-safexcel`.
+- **ath12k 908-01 to 908-04 and hostapd:** an access point with several links can
+  tell its clients to leave a link for a while. Only on IPQ53xx, and only when both
+  radios run firmware 1.6, so not on the Mercusys MR47BE v2.
+- **ath12k 907-10 and 907-11:** fixes for a router that is itself a Wi-Fi client
+  on several links.
+
+```sh
+cat /sys/kernel/debug/ppe/direct_switch            # Direct Switch and its counters
+lsmod | grep safexcel                              # is the crypto engine loaded
+grep -B1 -A3 safexcel /proc/crypto                 # what it offers
 ```
 
 ## Offload usage in LuCI
@@ -248,7 +273,7 @@ make -j$(nproc)
 - **George Moussalem** wrote the ECC default (0615).
 - **Kamil Bienkiewicz** wrote the checksum fallback (0600).
 - **[JiaY-shi](https://github.com/JiaY-shi)** wrote the IPQ53xx support this
-  builds on.
+  builds on, and the crypto engine support.
 
 The port to this tree was made with **Claude**, an AI model by Anthropic. The
 [main README](README.md#credits) lists everyone else.
