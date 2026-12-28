@@ -206,6 +206,14 @@ iw dev phy0.1-ap0 station dump | grep -E 'Station|rx (bytes|bitrate)'
 grep -c HW_OFFLOAD /proc/net/nf_conntrack          # should fall again soon
 ```
 
+## Offload usage in LuCI
+
+The package `luci-app-ppe-status` adds a section to the LuCI overview page. It
+shows how full the flow table of the PPE is, and how many of the flows are IPv4
+and IPv6. One connection takes two flows, one for each direction. It is not
+selected by default: `make menuconfig` → LuCI → Applications. The idea is from
+[VIKINGYFY's tree](https://github.com/VIKINGYFY/immortalwrt), the code is not.
+
 ## Build
 
 ```sh

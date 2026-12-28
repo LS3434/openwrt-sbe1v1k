@@ -1,0 +1,10 @@
+{
+	"luci-app-ppe-status": {
+		"description": "Grant access to the number of flows in hardware",
+		"read": {
+			"ubus": {
+				"luci.ppe-status": [ "getFlows" ]
+			}
+		}
+	}
+}
