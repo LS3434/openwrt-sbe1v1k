@@ -1,0 +1,43 @@
+From: Łukasz Szczur <lukasz2317@gmail.com>
+Date: Tue, 29 Dec 2026 19:00:00 +0100
+Subject: [PATCH] wifi: ath12k: add a parameter for the Ethernet receive offload
+
+Firmware 1.1 of the Mercusys MR47BE v2 does not advertise the Ethernet
+offload. Received frames then stay in the native Wi-Fi format, which Direct
+Switch leaves to the CPU: the PPE got no upload traffic at all.
+
+Add the module parameter rx_decap_offload to use the receive part anyway.
+Transmission is not changed, so EAPOL frames are sent as before.
+
+The idea is from the eth_offload parameter of LycorisWave, which turns on
+both directions.
+
+Link: https://github.com/LycorisWave/openwrt-mr47be-v2
+Assisted-by: Claude:claude-opus-5-6
+Signed-off-by: Łukasz Szczur <lukasz2317@gmail.com>
+---
+--- a/drivers/net/wireless/ath/ath12k/mac.c
++++ b/drivers/net/wireless/ath/ath12k/mac.c
+@@ -15504,6 +15504,12 @@
+ 	return 0;
+ }
+ 
++/* Firmware 1.1 does not advertise the Ethernet offload */
++static bool ath12k_rx_decap_offload;
++module_param_named(rx_decap_offload, ath12k_rx_decap_offload, bool, 0444);
++MODULE_PARM_DESC(rx_decap_offload,
++		 "Let the firmware turn received frames into Ethernet frames, even if it does not advertise it (default N)");
++
+ static int ath12k_mac_hw_register(struct ath12k_hw *ah)
+ {
+ 	struct ieee80211_hw *hw = ah->hw;
+@@ -15626,6 +15632,9 @@
+ 	if (test_bit(WMI_TLV_SERVICE_ETH_OFFLOAD, ar->wmi->wmi_ab->svc_map)) {
+ 		ieee80211_hw_set(hw, SUPPORTS_TX_ENCAP_OFFLOAD);
+ 		ieee80211_hw_set(hw, SUPPORTS_RX_DECAP_OFFLOAD);
++	} else if (ath12k_rx_decap_offload) {
++		ath12k_info(ab, "Ethernet receive offload enabled by parameter\n");
++		ieee80211_hw_set(hw, SUPPORTS_RX_DECAP_OFFLOAD);
+ 	}
+ 
+ 	if (cap->nss_ratio_enabled)
