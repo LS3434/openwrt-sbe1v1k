@@ -1,0 +1,24 @@
+From: Lycoris <lycoriswave@gmail.com>
+Date: Mon, 28 Dec 2026 02:09:17 +0300
+Subject: [PATCH] firmware: qcom_scm: report PAS auth_and_reset failures
+
+When TrustZone rejects auth_and_reset, the errno alone (-EINVAL for
+any a0 < 0 it cannot map) says nothing about why. Log the peripheral,
+the mapped error and the detail word TZ returns in a1, so a failing
+remoteproc start can be diagnosed from dmesg.
+
+Link: https://github.com/LycorisWave/openwrt-mr47be-v2
+Signed-off-by: Łukasz Szczur <lukasz2317@gmail.com>
+---
+--- a/drivers/firmware/qcom/qcom_scm.c
++++ b/drivers/firmware/qcom/qcom_scm.c
+@@ -777,6 +777,9 @@
+ 		goto disable_clk;
+ 
+ 	ret = qcom_scm_call(__scm->dev, &desc, &res);
++	if (ret)
++		dev_err(__scm->dev, "PAS auth_and_reset(%#x) failed: %d, detail %#llx\n",
++			pas_id, ret, (unsigned long long)res.result[0]);
+ 	qcom_scm_bw_disable();
+ 
+ disable_clk:
