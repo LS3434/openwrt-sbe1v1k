@@ -1,6 +1,8 @@
 # Mercusys MR47BE v2: the MAC address is in a file on the UBI partition tp_data.
 # Copy it to /tmp for board.d/02_network and the Wi-Fi hotplug script. The
 # partition is read-only and detached again.
+# This has to run before 10_indicate_preinit, which calls board.d for the first
+# time: that result is used for /etc/board.json later.
 # shellcheck disable=SC2046 # mknod needs the major and minor as two words
 
 mr47be_v2_copy_mac() {

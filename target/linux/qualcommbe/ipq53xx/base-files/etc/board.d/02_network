@@ -32,7 +32,7 @@ ipq53xx_setup_interfaces()
 		;;
 	mercusys,mr47be-v2)
 		ucidef_set_interfaces_lan_wan "lan1 lan2 lan3" "wan"
-		# Copied there by lib/preinit/26_mercusys_mr47be_v2_mac.
+		# Copied there by lib/preinit/09_mercusys_mr47be_v2_mac.
 		lan_mac=$(get_mac_binary /tmp/tp_data/default-mac 0)
 		if [ -n "$lan_mac" ]; then
 			wan_mac=$(macaddr_add "$lan_mac" 1)
