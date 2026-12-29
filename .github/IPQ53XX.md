@@ -7,7 +7,7 @@ based on `wifi-offload`, merged with OpenWrt main of 26 December 2026 (kernel
 
 > [!WARNING]
 > **Only the Mercusys MR47BE v2 has been started with this branch so far**, and
-> only its LAN ports have been tested. For the other routers, all patches apply
+> its tests are not finished. For the other routers, all patches apply
 > and the drivers and device trees compile. Make a full backup of the flash
 > first, above all of `0:ART`. Do not flash a WR11000 without a serial console.
 >
@@ -19,7 +19,7 @@ based on `wifi-offload`, merged with OpenWrt main of 26 December 2026 (kernel
 |---|---|
 | Cudy WR11000 | New on this branch, ported from r33bnet's tree, not tested here |
 | Xiaomi BE6500 (RN02) | New on this branch, ported from Jun-Hyuk Kim's tree, not tested here |
-| Mercusys MR47BE v2 | Starts, LAN ports work. WAN, offload and Wi-Fi not tested yet |
+| Mercusys MR47BE v2 | Starts. All ports, wired hardware NAT and 2.4 GHz work, the rest is being tested |
 | GL.iNet GL-BE6500, GL-BE9300 | From JiaY-shi's branch, not tested here |
 | Ubiquiti U7 Pro XGS | From JiaY-shi's branch, not tested here |
 
@@ -95,8 +95,14 @@ hardware offload.
 - the 1.1 firmware of both radios (`WLAN.WBE.1.1-03321`). The chip refuses to
   start version 1.6 from the `ath12k-firmware-ipq5332` package on the 2.4 GHz
   radio: `can't start rproc q6wcss: -22`.
-- the board data, `bdwlan.b12` (2.4 GHz) and `bdwlan.b1015` (5 and 6 GHz), both
-  as `board.bin`, and `fw_ini_cfg.bin` for 6 GHz.
+- the board data, `bdwlan.b12` (2.4 GHz, as `board.bin`) and `bdwlan.b1015` (5
+  and 6 GHz), and `fw_ini_cfg.bin` for 6 GHz.
+
+**The board data for 5 and 6 GHz has to be in a `board-2.bin`** that replaces the
+normal one, under the name
+`bus=pci,qmi-chip-id=0,qmi-board-id=255,variant=Mercusys-MR47BE-v2`. A `board.bin`
+is not enough: the chip reports 255 as its board ID, and the driver then takes the
+generic data for that number from the normal `board-2.bin`.
 
 They have no clear licence, so they are not published here. Put them in
 `files/lib/firmware/ath12k/` of the build folder, together with this
@@ -109,9 +115,16 @@ options ath12k_wifi7 ppe_ds_band=0
 
 The first line uses the older format to describe the two chips to the firmware
 (ath12k 934). The second one keeps Direct Switch off, as it was written for
-firmware 1.6. The driver changes for firmware 1.1 (ath12k 930 to 933) and the
-message with the reason for a failed start (2003) are from LycorisWave. Wi-Fi with
-these files has not been tested yet.
+firmware 1.6. The driver changes for firmware 1.1 (ath12k 930 to 933 and 935) and
+the message with the reason for a failed start (2003) are from LycorisWave. Set the
+country before turning the radios on, the firmware keeps 5 and 6 GHz off without it.
+
+Measured on 29 December 2026, over DHCP on a 1 Gbit/s line:
+
+| Test | Down | Up | CPU idle |
+|---|---|---|---|
+| Wired, hardware offload | 927 Mbit/s | 304 Mbit/s | 97 % |
+| 2.4 GHz, 20 MHz, without ath12k 935 | 99 Mbit/s | | 97 % |
 
 Installation:
 
@@ -131,8 +144,8 @@ LEDs of LAN1 and LAN3 are the other way around than in both ports.
 
 ## Hardware offload on routers with the QCA8386
 
-The code for wired NAT and PPPoE is in, but **it has never run**. On all
-three routers LAN and WAN are ports of the same switch, and share one 2.5 Gbit/s link
+The code for wired NAT and PPPoE is in. **NAT works on the Mercusys MR47BE v2**,
+PPPoE has not been tested yet. On all three routers LAN and WAN are ports of the same switch, and share one 2.5 Gbit/s link
 to the SoC. That needed:
 
 - **VLAN tags from the switch** (`tag_8021q`), set in the device trees.
@@ -284,7 +297,7 @@ make -j$(nproc)
 - **[circassion](https://github.com/circassion/openwrt-mr47be-v2)** and
   **[LycorisWave](https://github.com/LycorisWave/openwrt-mr47be-v2)** worked out the
   hardware of the Mercusys MR47BE v2. The loader fix (2002) and the changes for
-  Wi-Fi firmware 1.1 (930 to 933, 2003) are from LycorisWave.
+  Wi-Fi firmware 1.1 (930 to 933, 935, 2003) are from LycorisWave.
 - **[VIKINGYFY](https://github.com/VIKINGYFY/immortalwrt)** wrote the TCP fix (0619)
   and the Direct Switch receive counters (927 and 611).
 - **Christopher Griffin** wrote the patch that spreads the Wi-Fi interrupts (928).
