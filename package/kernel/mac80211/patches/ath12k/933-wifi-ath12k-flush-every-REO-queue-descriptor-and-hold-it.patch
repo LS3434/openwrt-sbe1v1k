@@ -1,0 +1,284 @@
+From: Lycoris <lycoriswave@gmail.com>
+Date: Mon, 28 Dec 2026 02:09:17 +0300
+Subject: [PATCH] wifi: ath12k: flush every REO queue descriptor and hold it
+ after the flush
+
+On IPQ5332 with WLAN.WBE.1.1 the kernel crashed after about ten hours
+with a corrupted kmalloc-2k freelist: the REO hardware wrote a queue
+descriptor back after the flush that preceded its free had completed, so
+the memory was already in other use.
+
+The queue descriptors of QoS TIDs are flushed with a single FLUSH_CACHE
+carrying FLUSH_QUEUE_1K_DESC. Flush every 128-byte descriptor with its own
+command again, as ath12k did before that flag was used. Also keep a flushed
+queue descriptor for reo_qdesc_hold_ms (2 s) before it is freed, filled
+with a pattern; a write by the hardware in that time is reported and
+counted in reo_late_writes. A descriptor whose flush failed is kept until
+the device goes down.
+
+Link: https://github.com/LycorisWave/openwrt-mr47be-v2
+[Only on boards with an IPQ5332. The IPQ9574 keeps the single command
+ and frees the descriptors at once, as before.]
+Signed-off-by: Łukasz Szczur <lukasz2317@gmail.com>
+---
+--- a/drivers/net/wireless/ath/ath12k/dp.c
++++ b/drivers/net/wireless/ath/ath12k/dp.c
+@@ -1537,6 +1537,9 @@
+ 	INIT_LIST_HEAD(&dp->reo_cmd_update_rx_queue_list);
+ 	spin_lock_init(&dp->reo_cmd_lock);
+ 	spin_lock_init(&dp->reo_rxq_flush_lock);
++	INIT_LIST_HEAD(&dp->reoq_quarantine_list);
++	spin_lock_init(&dp->reoq_quarantine_lock);
++	dp->reoq_quarantine = of_machine_is_compatible("qcom,ipq5332");
+ 
+ 	spin_lock_init(&dp->dp_lock);
+ 	INIT_LIST_HEAD(&dp->peers);
+--- a/drivers/net/wireless/ath/ath12k/dp.h
++++ b/drivers/net/wireless/ath/ath12k/dp.h
+@@ -521,6 +521,13 @@
+ 	 * - reo_cmd_list
+ 	 */
+ 	spinlock_t reo_cmd_lock;
++	/* REO queue descriptors kept for a while after their flush before
++	 * they are freed, see ath12k_dp_reoq_quarantine()
++	 */
++	struct list_head reoq_quarantine_list;
++	/* protects reoq_quarantine_list */
++	spinlock_t reoq_quarantine_lock;
++	bool reoq_quarantine;
+ 	struct ath12k_hp_update_timer reo_cmd_timer;
+ 	struct ath12k_hp_update_timer tx_ring_timer[DP_TCL_NUM_RING_MAX];
+ 	struct ath12k_spt_info *spt_info;
+--- a/drivers/net/wireless/ath/ath12k/dp_rx.c
++++ b/drivers/net/wireless/ath/ath12k/dp_rx.c
+@@ -394,6 +394,125 @@
+ 	}
+ }
+ 
++/* The REO hardware was seen writing a queue extension descriptor back into
++ * memory after the flush that preceded its free had completed (IPQ5332,
++ * WLAN.WBE.1.1: a kmalloc-2k object that had taken the memory over was
++ * overwritten). A queue descriptor whose flush completed is therefore
++ * filled with a pattern and kept for reo_qdesc_hold_ms before it is freed;
++ * a change of the pattern is reported and counted in reo_late_writes. A
++ * descriptor whose flush failed is kept until the device goes down.
++ */
++#define ATH12K_REOQ_QUARANTINE_PATTERN	0xe7
++
++static unsigned int ath12k_reo_qdesc_hold_ms = 2000;
++module_param_named(reo_qdesc_hold_ms, ath12k_reo_qdesc_hold_ms, uint, 0644);
++MODULE_PARM_DESC(reo_qdesc_hold_ms,
++		 "Time a flushed REO queue descriptor is kept before it is freed (ms)");
++
++static unsigned int ath12k_reo_late_writes;
++module_param_named(reo_late_writes, ath12k_reo_late_writes, uint, 0444);
++MODULE_PARM_DESC(reo_late_writes,
++		 "REO queue descriptors the hardware wrote after their flush");
++
++struct ath12k_dp_reoq_quarantine_elem {
++	struct list_head list;
++	struct ath12k_reoq_buf qbuf;
++	unsigned long ts;
++	bool hold;
++};
++
++static void ath12k_dp_reoq_release(struct ath12k_base *ab,
++				   struct ath12k_dp_reoq_quarantine_elem *elem)
++{
++	struct ath12k_reoq_buf *qbuf = &elem->qbuf;
++	u8 *p = PTR_ALIGN((u8 *)qbuf->vaddr, HAL_LINK_DESC_ALIGN);
++	u32 first = U32_MAX, last = 0, i;
++
++	dma_sync_single_for_cpu(ab->dev, qbuf->paddr_aligned, qbuf->size,
++				DMA_BIDIRECTIONAL);
++	for (i = 0; i < qbuf->size; i++) {
++		if (p[i] == ATH12K_REOQ_QUARANTINE_PATTERN)
++			continue;
++		if (first == U32_MAX)
++			first = i;
++		last = i;
++	}
++	if (first != U32_MAX) {
++		ath12k_reo_late_writes++;
++		ath12k_warn(ab, "REO queue descriptor written after its flush: +0x%x..+0x%x of %u bytes\n",
++			    first, last, qbuf->size);
++	}
++
++	ath12k_dp_rx_tid_cleanup(ab, qbuf);
++	kfree(elem);
++}
++
++static void ath12k_dp_reoq_reap(struct ath12k_dp *dp, bool all)
++{
++	unsigned long hold = msecs_to_jiffies(READ_ONCE(ath12k_reo_qdesc_hold_ms));
++	struct ath12k_dp_reoq_quarantine_elem *elem, *tmp;
++	LIST_HEAD(reap);
++
++	spin_lock_bh(&dp->reoq_quarantine_lock);
++	list_for_each_entry_safe(elem, tmp, &dp->reoq_quarantine_list, list) {
++		if (!all && elem->hold)
++			continue;
++		/* the list is in the order of the flushes */
++		if (!all && time_before(jiffies, elem->ts + hold))
++			break;
++		list_move_tail(&elem->list, &reap);
++	}
++	spin_unlock_bh(&dp->reoq_quarantine_lock);
++
++	list_for_each_entry_safe(elem, tmp, &reap, list) {
++		list_del(&elem->list);
++		ath12k_dp_reoq_release(dp->ab, elem);
++	}
++}
++
++static void ath12k_dp_reoq_quarantine(struct ath12k_dp *dp,
++				      struct ath12k_reoq_buf *qbuf, bool hold)
++{
++	struct ath12k_dp_reoq_quarantine_elem *elem;
++	struct ath12k_base *ab = dp->ab;
++	u8 *p;
++
++	if (!qbuf->vaddr)
++		return;
++
++	if (!dp->reoq_quarantine) {
++		ath12k_dp_rx_tid_cleanup(ab, qbuf);
++		return;
++	}
++
++	elem = kzalloc_obj(*elem, GFP_ATOMIC);
++	if (!elem) {
++		if (!hold)
++			ath12k_dp_rx_tid_cleanup(ab, qbuf);
++		else
++			qbuf->vaddr = NULL;
++		return;
++	}
++
++	p = PTR_ALIGN((u8 *)qbuf->vaddr, HAL_LINK_DESC_ALIGN);
++	dma_sync_single_for_cpu(ab->dev, qbuf->paddr_aligned, qbuf->size,
++				DMA_BIDIRECTIONAL);
++	memset(p, ATH12K_REOQ_QUARANTINE_PATTERN, qbuf->size);
++	dma_sync_single_for_device(ab->dev, qbuf->paddr_aligned, qbuf->size,
++				   DMA_BIDIRECTIONAL);
++
++	elem->qbuf = *qbuf;
++	elem->ts = jiffies;
++	elem->hold = hold;
++	qbuf->vaddr = NULL;
++
++	spin_lock_bh(&dp->reoq_quarantine_lock);
++	list_add_tail(&elem->list, &dp->reoq_quarantine_list);
++	spin_unlock_bh(&dp->reoq_quarantine_lock);
++
++	ath12k_dp_reoq_reap(dp, false);
++}
++
+ void ath12k_dp_rx_reo_cmd_list_cleanup(struct ath12k_base *ab)
+ {
+ 	struct ath12k_dp *dp = ath12k_ab_to_dp(ab);
+@@ -424,6 +543,8 @@
+ 		kfree(cmd);
+ 	}
+ 	spin_unlock_bh(&dp->reo_cmd_lock);
++
++	ath12k_dp_reoq_reap(dp, true);
+ }
+ 
+ void ath12k_dp_reo_cmd_free(struct ath12k_dp *dp, void *ctx,
+@@ -435,7 +556,9 @@
+ 		ath12k_warn(dp->ab, "failed to flush rx tid hw desc, tid %d status %d\n",
+ 			    rx_tid->tid, status);
+ 
+-	ath12k_dp_rx_tid_cleanup(dp->ab, &rx_tid->qbuf);
++	ath12k_dp_reoq_quarantine(dp, &rx_tid->qbuf,
++				  status != HAL_REO_CMD_SUCCESS &&
++				  status != HAL_REO_CMD_DRAIN);
+ }
+ EXPORT_SYMBOL(ath12k_dp_reo_cmd_free);
+ 
+@@ -530,7 +653,7 @@
+ 
+ 	return;
+ free_desc:
+-	ath12k_dp_rx_tid_cleanup(ab, &rx_tid->qbuf);
++	ath12k_dp_reoq_quarantine(dp, &rx_tid->qbuf, status != HAL_REO_CMD_DRAIN);
+ }
+ EXPORT_SYMBOL(ath12k_dp_rx_tid_del_func);
+ 
+--- a/drivers/net/wireless/ath/ath12k/hal.c
++++ b/drivers/net/wireless/ath/ath12k/hal.c
+@@ -391,6 +391,7 @@
+ 	else
+ 		return ((srng->ring_size - hp + tp) / srng->entry_size) - 1;
+ }
++EXPORT_SYMBOL(ath12k_hal_srng_src_num_free);
+ 
+ void *ath12k_hal_srng_src_next_peek(struct ath12k_base *ab,
+ 				    struct hal_srng *srng)
+--- a/drivers/net/wireless/ath/ath12k/wifi7/dp_rx.c
++++ b/drivers/net/wireless/ath/ath12k/wifi7/dp_rx.c
+@@ -221,11 +221,53 @@
+ 	return 0;
+ }
+ 
++/* A single FLUSH_CACHE with FLUSH_QUEUE_1K_DESC does not flush the whole
++ * 1K-window queue on IPQ5332 with WLAN.WBE.1.1: an extension descriptor
++ * stayed in the REO cache and was written back after the queue memory had
++ * been freed. Flush every 128-byte descriptor, as before that flag was used;
++ * reo_flush_1k=1 brings the single command back for comparison. Other SoCs
++ * always use it.
++ */
++static bool ath12k_wifi7_reo_flush_1k;
++module_param_named(reo_flush_1k, ath12k_wifi7_reo_flush_1k, bool, 0644);
++MODULE_PARM_DESC(reo_flush_1k,
++		 "Flush a REO queue with one FLUSH_QUEUE_1K_DESC command instead of one command per descriptor");
++
+ int ath12k_wifi7_dp_reo_cache_flush(struct ath12k_base *ab,
+ 				    struct ath12k_dp_rx_tid_rxq *rx_tid)
+ {
++	struct ath12k_dp *dp = ath12k_ab_to_dp(ab);
++	bool flush_1k = !dp->reoq_quarantine || READ_ONCE(ath12k_wifi7_reo_flush_1k);
+ 	struct ath12k_hal_reo_cmd cmd = {};
+-	int ret;
++	u32 desc_sz, tot_desc_sz;
++	struct hal_srng *srng;
++	int ret, num_free;
++
++	desc_sz = ath12k_wifi7_hal_reo_qdesc_size(0, HAL_DESC_REO_NON_QOS_TID);
++	tot_desc_sz = rx_tid->qbuf.size;
++
++	if (!flush_1k && tot_desc_sz > desc_sz) {
++		/* send all commands of the queue or none of them */
++		srng = &ab->hal.srng_list[dp->reo_cmd_ring.ring_id];
++		spin_lock_bh(&srng->lock);
++		num_free = ath12k_hal_srng_src_num_free(ab, srng, true);
++		spin_unlock_bh(&srng->lock);
++		if (num_free < DIV_ROUND_UP(tot_desc_sz, desc_sz))
++			return -ENOBUFS;
++
++		while (tot_desc_sz > desc_sz) {
++			tot_desc_sz -= desc_sz;
++			memset(&cmd, 0, sizeof(cmd));
++			cmd.addr_lo = lower_32_bits(rx_tid->qbuf.paddr_aligned + tot_desc_sz);
++			cmd.addr_hi = upper_32_bits(rx_tid->qbuf.paddr_aligned + tot_desc_sz);
++			ret = ath12k_wifi7_dp_reo_cmd_send(ab, rx_tid,
++							   HAL_REO_CMD_FLUSH_CACHE,
++							   &cmd, NULL);
++			if (ret)
++				return ret;
++		}
++		memset(&cmd, 0, sizeof(cmd));
++	}
+ 
+ 	cmd.addr_lo = lower_32_bits(rx_tid->qbuf.paddr_aligned);
+ 	cmd.addr_hi = upper_32_bits(rx_tid->qbuf.paddr_aligned);
+@@ -241,7 +283,7 @@
+ 	 * flush commands for each QoS TID, improving efficiency.
+ 	 */
+ 
+-	if (rx_tid->tid != HAL_DESC_REO_NON_QOS_TID)
++	if (flush_1k && rx_tid->tid != HAL_DESC_REO_NON_QOS_TID)
+ 		cmd.flag |= HAL_REO_CMD_FLG_FLUSH_QUEUE_1K_DESC;
+ 
+ 	ret = ath12k_wifi7_dp_reo_cmd_send(ab, rx_tid,

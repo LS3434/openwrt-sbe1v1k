@@ -1,0 +1,52 @@
+From: Lycoris <lycoriswave@gmail.com>
+Date: Mon, 28 Dec 2026 02:09:17 +0300
+Subject: [PATCH] wifi: ath12k: fix the AHB NAPI interrupt masking order
+
+Mask the interrupts of a group only if its NAPI instance can be scheduled,
+and unmask them only if polling really ended. Otherwise a group can be left
+masked, or unmasked while it is still polled. Also check that each
+interrupt exists before it is requested.
+
+Link: https://github.com/LycorisWave/openwrt-mr47be-v2
+Signed-off-by: Łukasz Szczur <lukasz2317@gmail.com>
+---
+--- a/drivers/net/wireless/ath/ath12k/ahb.c
++++ b/drivers/net/wireless/ath/ath12k/ahb.c
+@@ -635,10 +635,8 @@
+ 	int work_done;
+ 
+ 	work_done = ath12k_dp_service_srng(dp, irq_grp, budget);
+-	if (work_done < budget) {
+-		napi_complete_done(napi, work_done);
++	if (work_done < budget && napi_complete_done(napi, work_done))
+ 		ath12k_ahb_ext_grp_enable(irq_grp);
+-	}
+ 
+ 	if (work_done > budget)
+ 		work_done = budget;
+@@ -653,9 +651,10 @@
+ 	/* last interrupt received for this group */
+ 	irq_grp->timestamp = jiffies;
+ 
+-	ath12k_ahb_ext_grp_disable(irq_grp);
+-
+-	napi_schedule(&irq_grp->napi);
++	if (napi_schedule_prep(&irq_grp->napi)) {
++		ath12k_ahb_ext_grp_disable(irq_grp);
++		__napi_schedule(&irq_grp->napi);
++	}
+ 
+ 	return IRQ_HANDLED;
+ }
+@@ -725,6 +724,11 @@
+ 
+ 			irq = platform_get_irq_byname(ab->pdev,
+ 						      irq_name[irq_idx]);
++			if (irq < 0) {
++				ath12k_err(ab, "failed to get irq %s: %d\n",
++					   irq_name[irq_idx], irq);
++				return irq;
++			}
+ 			ab->irq_num[irq_idx] = irq;
+ 			irq_set_status_flags(irq, IRQ_NOAUTOEN | IRQ_DISABLE_UNLAZY);
+ 			ret = devm_request_irq(ab->dev, irq,

@@ -1,0 +1,290 @@
+From: Lycoris <lycoriswave@gmail.com>
+Date: Mon, 28 Dec 2026 02:09:17 +0300
+Subject: [PATCH] wifi: ath12k: download the firmware INI configuration
+
+Vendor firmware packages ship a firmware INI configuration (fw_ini_cfg.bin)
+next to the board data. The vendor driver sends it with the WLFW INI file
+download request (0x56) right after the host capabilities. On the Mercusys
+MR47BE (QCN9274 dual-MAC) the file carries the 6 GHz deployment type and
+power mode mask. Without it the 1.1 firmware disables all 6 GHz channels
+with the board's own board data.
+
+Download the file if it is present in the firmware directory. Boards
+without it are not affected.
+
+Link: https://github.com/LycorisWave/openwrt-mr47be-v2
+Signed-off-by: Łukasz Szczur <lukasz2317@gmail.com>
+---
+--- a/drivers/net/wireless/ath/ath12k/qmi.c
++++ b/drivers/net/wireless/ath/ath12k/qmi.c
+@@ -1620,6 +1620,131 @@
+ 	},
+ };
+ 
++static const struct qmi_elem_info qmi_wlanfw_ini_file_download_req_msg_v01_ei[] = {
++	{
++		.data_type	= QMI_OPT_FLAG,
++		.elem_len	= 1,
++		.elem_size	= sizeof(u8),
++		.array_type	= NO_ARRAY,
++		.tlv_type	= 0x10,
++		.offset		= offsetof(struct qmi_wlanfw_ini_file_download_req_msg_v01,
++					   file_type_valid),
++	},
++	{
++		.data_type	= QMI_SIGNED_4_BYTE_ENUM,
++		.elem_len	= 1,
++		.elem_size	= sizeof(u32),
++		.array_type	= NO_ARRAY,
++		.tlv_type	= 0x10,
++		.offset		= offsetof(struct qmi_wlanfw_ini_file_download_req_msg_v01,
++					   file_type),
++	},
++	{
++		.data_type	= QMI_OPT_FLAG,
++		.elem_len	= 1,
++		.elem_size	= sizeof(u8),
++		.array_type	= NO_ARRAY,
++		.tlv_type	= 0x11,
++		.offset		= offsetof(struct qmi_wlanfw_ini_file_download_req_msg_v01,
++					   total_size_valid),
++	},
++	{
++		.data_type	= QMI_UNSIGNED_4_BYTE,
++		.elem_len	= 1,
++		.elem_size	= sizeof(u32),
++		.array_type	= NO_ARRAY,
++		.tlv_type	= 0x11,
++		.offset		= offsetof(struct qmi_wlanfw_ini_file_download_req_msg_v01,
++					   total_size),
++	},
++	{
++		.data_type	= QMI_OPT_FLAG,
++		.elem_len	= 1,
++		.elem_size	= sizeof(u8),
++		.array_type	= NO_ARRAY,
++		.tlv_type	= 0x12,
++		.offset		= offsetof(struct qmi_wlanfw_ini_file_download_req_msg_v01,
++					   seg_id_valid),
++	},
++	{
++		.data_type	= QMI_UNSIGNED_4_BYTE,
++		.elem_len	= 1,
++		.elem_size	= sizeof(u32),
++		.array_type	= NO_ARRAY,
++		.tlv_type	= 0x12,
++		.offset		= offsetof(struct qmi_wlanfw_ini_file_download_req_msg_v01,
++					   seg_id),
++	},
++	{
++		.data_type	= QMI_OPT_FLAG,
++		.elem_len	= 1,
++		.elem_size	= sizeof(u8),
++		.array_type	= NO_ARRAY,
++		.tlv_type	= 0x13,
++		.offset		= offsetof(struct qmi_wlanfw_ini_file_download_req_msg_v01,
++					   data_valid),
++	},
++	{
++		.data_type	= QMI_DATA_LEN,
++		.elem_len	= 1,
++		.elem_size	= sizeof(u16),
++		.array_type	= NO_ARRAY,
++		.tlv_type	= 0x13,
++		.offset		= offsetof(struct qmi_wlanfw_ini_file_download_req_msg_v01,
++					   data_len),
++	},
++	{
++		.data_type	= QMI_UNSIGNED_1_BYTE,
++		.elem_len	= QMI_WLANFW_MAX_DATA_SIZE_V01,
++		.elem_size	= sizeof(u8),
++		.array_type	= VAR_LEN_ARRAY,
++		.tlv_type	= 0x13,
++		.offset		= offsetof(struct qmi_wlanfw_ini_file_download_req_msg_v01,
++					   data),
++	},
++	{
++		.data_type	= QMI_OPT_FLAG,
++		.elem_len	= 1,
++		.elem_size	= sizeof(u8),
++		.array_type	= NO_ARRAY,
++		.tlv_type	= 0x14,
++		.offset		= offsetof(struct qmi_wlanfw_ini_file_download_req_msg_v01,
++					   end_valid),
++	},
++	{
++		.data_type	= QMI_UNSIGNED_1_BYTE,
++		.elem_len	= 1,
++		.elem_size	= sizeof(u8),
++		.array_type	= NO_ARRAY,
++		.tlv_type	= 0x14,
++		.offset		= offsetof(struct qmi_wlanfw_ini_file_download_req_msg_v01,
++					   end),
++	},
++	{
++		.data_type	= QMI_EOTI,
++		.array_type	= NO_ARRAY,
++		.tlv_type	= QMI_COMMON_TLV_TYPE,
++	},
++};
++
++static const struct qmi_elem_info qmi_wlanfw_ini_file_download_resp_msg_v01_ei[] = {
++	{
++		.data_type	= QMI_STRUCT,
++		.elem_len	= 1,
++		.elem_size	= sizeof(struct qmi_response_type_v01),
++		.array_type	= NO_ARRAY,
++		.tlv_type	= 0x02,
++		.offset		= offsetof(struct qmi_wlanfw_ini_file_download_resp_msg_v01,
++					   resp),
++		.ei_array	= qmi_response_type_v01_ei,
++	},
++	{
++		.data_type	= QMI_EOTI,
++		.array_type	= NO_ARRAY,
++		.tlv_type	= QMI_COMMON_TLV_TYPE,
++	},
++};
++
+ static const struct qmi_elem_info qmi_wlanfw_bdf_download_resp_msg_v01_ei[] = {
+ 	{
+ 		.data_type	= QMI_STRUCT,
+@@ -4415,6 +4540,90 @@
+ 	.del_server = ath12k_qmi_ops_del_server,
+ };
+ 
++/*
++ * Some boards ship a firmware INI configuration (fw_ini_cfg.bin) next to the
++ * board data, e.g. with the 6 GHz deployment type and power mode mask. The
++ * vendor driver downloads it right after the host capabilities; without it
++ * the firmware may use defaults that differ from what the board data was
++ * made for. The file is optional.
++ */
++static int ath12k_qmi_ini_file_download(struct ath12k_base *ab)
++{
++	struct qmi_wlanfw_ini_file_download_resp_msg_v01 resp = {};
++	struct qmi_wlanfw_ini_file_download_req_msg_v01 *req;
++	const struct firmware *fw;
++	struct qmi_txn txn;
++	const u8 *pos;
++	u32 remaining;
++	int ret = 0;
++
++	fw = ath12k_core_firmware_request(ab, ATH12K_QMI_FW_INI_FILE);
++	if (IS_ERR(fw))
++		return 0;
++
++	req = kzalloc(sizeof(*req), GFP_KERNEL);
++	if (!req) {
++		ret = -ENOMEM;
++		goto out_fw;
++	}
++
++	pos = fw->data;
++	remaining = fw->size;
++
++	while (remaining) {
++		req->file_type_valid = 1;
++		req->file_type = ATH12K_QMI_INI_FILE_TYPE_FW_INI_CFG;
++		req->total_size_valid = 1;
++		req->total_size = fw->size;
++		req->seg_id_valid = 1;
++		req->data_valid = 1;
++		req->data_len = min_t(u32, remaining, QMI_WLANFW_MAX_DATA_SIZE_V01);
++		req->end_valid = 1;
++		req->end = (req->data_len == remaining);
++		memcpy(req->data, pos, req->data_len);
++
++		ret = qmi_txn_init(&ab->qmi.handle, &txn,
++				   qmi_wlanfw_ini_file_download_resp_msg_v01_ei,
++				   &resp);
++		if (ret < 0)
++			goto out;
++
++		ret = qmi_send_request(&ab->qmi.handle, NULL, &txn,
++				       QMI_WLANFW_INI_FILE_DOWNLOAD_REQ_V01,
++				       QMI_WLANFW_INI_FILE_DOWNLOAD_REQ_MSG_V01_MAX_LEN,
++				       qmi_wlanfw_ini_file_download_req_msg_v01_ei,
++				       req);
++		if (ret < 0) {
++			qmi_txn_cancel(&txn);
++			goto out;
++		}
++
++		ret = qmi_txn_wait(&txn, msecs_to_jiffies(ATH12K_QMI_WLANFW_TIMEOUT_MS));
++		if (ret < 0)
++			goto out;
++
++		if (resp.resp.result != QMI_RESULT_SUCCESS_V01) {
++			ath12k_warn(ab, "qmi fw ini download failed, result: %d, err: %d\n",
++				    resp.resp.result, resp.resp.error);
++			ret = -EINVAL;
++			goto out;
++		}
++
++		remaining -= req->data_len;
++		pos += req->data_len;
++		req->seg_id++;
++	}
++
++	ath12k_info(ab, "downloaded %s (%zu bytes)\n", ATH12K_QMI_FW_INI_FILE,
++		    fw->size);
++
++out:
++	kfree(req);
++out_fw:
++	release_firmware(fw);
++	return ret;
++}
++
+ static int ath12k_qmi_event_host_cap(struct ath12k_qmi *qmi)
+ {
+ 	struct ath12k_base *ab = qmi->ab;
+@@ -4427,7 +4636,12 @@
+ 		return ret;
+ 	}
+ 
+-	return ret;
++	ret = ath12k_qmi_ini_file_download(ab);
++	if (ret < 0)
++		ath12k_warn(ab, "failed to download firmware ini configuration: %d\n",
++			    ret);
++
++	return 0;
+ }
+ 
+ static void ath12k_qmi_driver_event_work(struct work_struct *work)
+--- a/drivers/net/wireless/ath/ath12k/qmi.h
++++ b/drivers/net/wireless/ath/ath12k/qmi.h
+@@ -518,6 +518,31 @@
+ #define QMI_WLANFW_BDF_DOWNLOAD_RESP_MSG_V01_MAX_LEN	7
+ #define QMI_WLANFW_BDF_DOWNLOAD_RESP_V01		0x0025
+ #define QMI_WLANFW_BDF_DOWNLOAD_REQ_V01			0x0025
++#define QMI_WLANFW_INI_FILE_DOWNLOAD_REQ_V01		0x0056
++#define QMI_WLANFW_INI_FILE_DOWNLOAD_RESP_V01		0x0056
++#define QMI_WLANFW_INI_FILE_DOWNLOAD_REQ_MSG_V01_MAX_LEN	6174
++#define ATH12K_QMI_FW_INI_FILE				"fw_ini_cfg.bin"
++
++/* enum wlfw_ini_file_type_v01 */
++#define ATH12K_QMI_INI_FILE_TYPE_FW_INI_CFG		0
++
++struct qmi_wlanfw_ini_file_download_req_msg_v01 {
++	u8 file_type_valid;
++	u32 file_type;
++	u8 total_size_valid;
++	u32 total_size;
++	u8 seg_id_valid;
++	u32 seg_id;
++	u8 data_valid;
++	u32 data_len;
++	u8 data[QMI_WLANFW_MAX_DATA_SIZE_V01];
++	u8 end_valid;
++	u8 end;
++};
++
++struct qmi_wlanfw_ini_file_download_resp_msg_v01 {
++	struct qmi_response_type_v01 resp;
++};
+ /* TODO: Need to check with MCL and FW team that data can be pointer and
+  * can be last element in structure
+  */

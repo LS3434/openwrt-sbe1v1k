@@ -1,0 +1,53 @@
+From: Lycoris <lycoriswave@gmail.com>
+Date: Mon, 28 Dec 2026 02:09:17 +0300
+Subject: [PATCH] wifi: ath12k: request the host2rxdma interrupt on AHB and
+ drain the release ring
+
+The interrupt host2rxdma-host-buf-ring-mac1 was never requested. And on the
+IPQ5332 the interrupt of the Rx release ring (WBM2SW3) has been seen to
+stay silent, so look at that ring as well when frames are received.
+
+Link: https://github.com/LycorisWave/openwrt-mr47be-v2
+Signed-off-by: Łukasz Szczur <lukasz2317@gmail.com>
+---
+--- a/drivers/net/wireless/ath/ath12k/ahb.c
++++ b/drivers/net/wireless/ath/ath12k/ahb.c
+@@ -715,6 +715,11 @@
+ 			    num_irq < ATH12K_EXT_IRQ_NUM_MAX)
+ 				irq_grp->irqs[num_irq++] =
+ 					rxdma2host_monitor_destination_mac1;
++
++			if (ring_mask->host2rxdma[i] & BIT(j) &&
++			    num_irq < ATH12K_EXT_IRQ_NUM_MAX)
++				irq_grp->irqs[num_irq++] =
++					host2rxdma_host_buf_ring_mac1 - j;
+ 		}
+ 
+ 		irq_grp->num_irq = num_irq;
+--- a/drivers/net/wireless/ath/ath12k/wifi7/dp.c
++++ b/drivers/net/wireless/ath/ath12k/wifi7/dp.c
+@@ -66,6 +66,24 @@
+ 		tot_work_done += work_done;
+ 		if (budget <= 0)
+ 			goto done;
++
++		if (dp->ab->hif.bus == ATH12K_BUS_AHB &&
++		    !dp->hw_params->ring_mask->rx_wbm_rel[grp_id]) {
++			struct hal_srng *rel_srng =
++				&dp->hal->srng_list[dp->rx_rel_ring.ring_id];
++
++			if (rel_srng->initialized &&
++			    rel_srng->u.dst_ring.hp_addr &&
++			    READ_ONCE(*rel_srng->u.dst_ring.hp_addr) !=
++			    READ_ONCE(rel_srng->u.dst_ring.tp)) {
++				work_done = ath12k_wifi7_dp_rx_process_wbm_err(dp, napi,
++									       budget);
++				budget -= work_done;
++				tot_work_done += work_done;
++				if (budget <= 0)
++					goto done;
++			}
++		}
+ 	}
+ 
+ 	if (dp->hw_params->ring_mask->rx_mon_status[grp_id]) {
