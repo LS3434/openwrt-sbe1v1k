@@ -19,7 +19,7 @@ based on `wifi-offload`, merged with OpenWrt main of 26 December 2026 (kernel
 |---|---|
 | Cudy WR11000 | New on this branch, ported from r33bnet's tree, not tested here |
 | Xiaomi BE6500 (RN02) | New on this branch, ported from Jun-Hyuk Kim's tree, not tested here |
-| Mercusys MR47BE v2 | Starts. All ports, wired hardware NAT and 2.4 GHz work, the rest is being tested |
+| Mercusys MR47BE v2 | Starts. All ports, hardware NAT and all three Wi-Fi bands work, PPPoE not tested yet |
 | GL.iNet GL-BE6500, GL-BE9300 | From JiaY-shi's branch, not tested here |
 | Ubiquiti U7 Pro XGS | From JiaY-shi's branch, not tested here |
 
@@ -109,13 +109,16 @@ They have no clear licence, so they are not published here. Put them in
 `files/etc/modules.conf`:
 
 ```
-options ath12k mlo_topology_v2=0
+options ath12k mlo_topology_v2=0 rx_decap_offload=1
 options ath12k_wifi7 ppe_ds_band=0
 ```
 
 The first line uses the older format to describe the two chips to the firmware
-(ath12k 934). The second one keeps Direct Switch off, as it was written for
-firmware 1.6. The driver changes for firmware 1.1 (ath12k 930 to 933 and 935) and
+(ath12k 934), and lets the firmware turn received frames into Ethernet frames,
+which it can be asked to do but does not advertise (ath12k 936, not tested yet).
+Direct Switch leaves uploads to the CPU without that. The second line keeps Direct
+Switch off after a start, as it was written for firmware 1.6. Turn it on with
+`echo 5,6 > /sys/module/ath12k_wifi7/parameters/ppe_ds_band`. The driver changes for firmware 1.1 (ath12k 930 to 933 and 935) and
 the message with the reason for a failed start (2003) are from LycorisWave. Set the
 country before turning the radios on, the firmware keeps 5 and 6 GHz off without it.
 
@@ -124,7 +127,11 @@ Measured on 29 December 2026, over DHCP on a 1 Gbit/s line:
 | Test | Down | Up | CPU idle |
 |---|---|---|---|
 | Wired, hardware offload | 927 Mbit/s | 304 Mbit/s | 97 % |
-| 2.4 GHz, 20 MHz, without ath12k 935 | 99 Mbit/s | | 97 % |
+| 5 GHz, 160 MHz, hardware offload | 925 Mbit/s | | 60 % |
+| 6 GHz, 160 MHz, hardware offload | 922 Mbit/s | | 61 % |
+| 5 GHz, 160 MHz, Direct Switch | 1.0 Gbit/s | 280 Mbit/s | 92 % down, 87 % up |
+
+The upload in the last line still went through the CPU (without ath12k 936).
 
 Installation:
 
