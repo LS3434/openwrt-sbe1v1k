@@ -1,0 +1,37 @@
+From: Łukasz Szczur <lukasz2317@gmail.com>
+Date: Tue, 29 Dec 2026 18:00:00 +0100
+Subject: [PATCH] wifi: ath12k: add a parameter for the MLO topology format
+
+The version 2 topology is used for all groups of chips. It is known to work
+with firmware 1.6. The Mercusys MR47BE v2 cannot use that on its 2.4 GHz
+radio, and the port that is known to work with its 1.1 firmware sends the
+first version. Add the module parameter mlo_topology_v2 to choose.
+
+Signed-off-by: Łukasz Szczur <lukasz2317@gmail.com>
+---
+--- a/drivers/net/wireless/ath/ath12k/qmi.c
++++ b/drivers/net/wireless/ath/ath12k/qmi.c
+@@ -2267,6 +2267,14 @@
+ 	ag->hw_link_id_init_done = true;
+ }
+ 
++/* The version of the firmware is not known yet when the host capabilities are
++ * sent, so this cannot be detected.
++ */
++static bool ath12k_mlo_topology_v2 = true;
++module_param_named(mlo_topology_v2, ath12k_mlo_topology_v2, bool, 0444);
++MODULE_PARM_DESC(mlo_topology_v2,
++		 "Describe a group of chips to the firmware in the version 2 format (default Y, set to N for firmware 1.1)");
++
+ static int
+ ath12k_qmi_fill_mlo_adjacent_info(struct ath12k_base *ab,
+ 				  struct wlfw_host_mlo_chip_info_s_v02 *info)
+@@ -2368,7 +2376,7 @@
+ 		return -EINVAL;
+ 	}
+ 
+-	use_v2 = ag->num_devices > 1;
++	use_v2 = ag->num_devices > 1 && ath12k_mlo_topology_v2;
+ 	max_num_chips = use_v2 ? QMI_WLFW_MAX_NUM_MLO_CHIPS_V2_V01 :
+ 				 QMI_WLFW_MAX_NUM_MLO_CHIPS_V01;
+ 	if (ag->num_devices > max_num_chips) {
