@@ -107,6 +107,9 @@ head /sys/kernel/debug/ppe/flows
 `luci-app-ppe-status` shows the use of the table on the LuCI overview page. It is
 not selected by default: `make menuconfig` → LuCI → Applications.
 
+The ports on that page count all traffic, also what the hardware forwards. `br-lan`
+and `pppoe-wan` count only what the CPU sees.
+
 ## Direct Switch
 
 With ordinary offload, the CPU still passes every packet to and from Wi-Fi once.
@@ -345,7 +348,7 @@ In [`target/linux/qualcommbe/patches-6.18`](../target/linux/qualcommbe/patches-6
 | Patch | What it does | Author |
 |---|---|---|
 | 0600 | Lets the CPU do the checksum of frames the PPE cannot read | Kamil Bienkiewicz |
-| 0601 to 0603 | QCA8386 switch driver and the start of its PHYs | louij2, driver extended by Jun-Hyuk Kim |
+| 0601 to 0603 | QCA8386 switch driver and the start of its PHYs | louij2, driver extended by Jun-Hyuk Kim, port counters by this project |
 | 0604 to 0607, 0609, 0618 | Clock, flash and memory fixes | r33bnet |
 | 0610 to 0612 | More reliable start of the switch and of its link to the SoC | Jun-Hyuk Kim |
 | 0613 | Gives LAN and WAN their own interface and MAC address in the PPE when they share a link | This project |

@@ -308,6 +308,25 @@ struct qca8386_selfcheck_sample {
 	u64 nd_otherhost;	/* wan netdevice rx_otherhost_dropped */
 };
 
+/* Counters of a user port for its netdevice, see qca8386_stats_work(). */
+enum {
+	QCA8386_STAT_RX_BYTES,
+	QCA8386_STAT_TX_BYTES,
+	QCA8386_STAT_RX_UNICAST,
+	QCA8386_STAT_RX_MULTI,
+	QCA8386_STAT_RX_BROAD,
+	QCA8386_STAT_RX_FCS_ERR,
+	QCA8386_STAT_TX_UNICAST,
+	QCA8386_STAT_TX_MULTI,
+	QCA8386_STAT_TX_BROAD,
+	QCA8386_NUM_STATS
+};
+
+struct qca8386_port_stats {
+	u32 last[QCA8386_NUM_STATS];	/* register values of the last read */
+	u64 sum[QCA8386_NUM_STATS];
+};
+
 struct qca8386_priv {
 	struct device *dev;
 	struct mii_bus *bus;
@@ -364,6 +383,13 @@ struct qca8386_priv {
 	struct notifier_block wan_nb;
 	bool wan_clk_set, wan_up;
 	int wan_speed;
+	/* Port counters: a bit per user port with a link, and per port read
+	 * by the last run of the work. stats_lock protects the sums.
+	 */
+	struct delayed_work stats_work;
+	unsigned long stats_link, stats_polled;
+	spinlock_t stats_lock;
+	struct qca8386_port_stats stats[QCA8386_NUM_PORTS];
 	struct dentry *dbg_dir;
 	u8 switch_id;
 	u8 switch_revision;
@@ -1794,6 +1820,88 @@ static int qca8386_change_tag_protocol(struct dsa_switch *ds,
 	return 0;
 }
 
+/* ---- port counters of the netdevices -------------------------------------
+ *
+ * Frames forwarded by the PPE or by the switch itself never reach the CPU, so
+ * the software counters of a user port miss them. Take the counters of the
+ * switch instead. ndo_get_stats64() must not sleep and MDIO does, so a work
+ * reads them once a second for the ports with a link, and once more after the
+ * link went down.
+ *
+ * Only the low word of the byte counters is read: the two words cannot be read
+ * at once. It wraps after 13 s at 2.5 Gbit/s.
+ */
+static const u8 qca8386_stat_regs[QCA8386_NUM_STATS] = {
+	[QCA8386_STAT_RX_BYTES]		= 0x3c,
+	[QCA8386_STAT_TX_BYTES]		= 0x84,
+	[QCA8386_STAT_RX_UNICAST]	= 0xa8,
+	[QCA8386_STAT_RX_MULTI]		= 0x08,
+	[QCA8386_STAT_RX_BROAD]		= 0x00,
+	[QCA8386_STAT_RX_FCS_ERR]	= 0x0c,
+	[QCA8386_STAT_TX_UNICAST]	= 0xac,
+	[QCA8386_STAT_TX_MULTI]		= 0x5c,
+	[QCA8386_STAT_TX_BROAD]		= 0x54,
+};
+
+static void qca8386_stats_update(struct qca8386_priv *priv, int port, bool count)
+{
+	struct qca8386_port_stats *st = &priv->stats[port];
+	u32 val[QCA8386_NUM_STATS];
+	int i;
+
+	for (i = 0; i < QCA8386_NUM_STATS; i++)
+		if (qca8386_read(priv, QCA8386_PORT_MIB_COUNTER(port) + qca8386_stat_regs[i],
+				 &val[i]))
+			return;
+
+	spin_lock_bh(&priv->stats_lock);
+	for (i = 0; i < QCA8386_NUM_STATS; i++) {
+		if (count)
+			st->sum[i] += (u32)(val[i] - st->last[i]);
+		st->last[i] = val[i];
+	}
+	spin_unlock_bh(&priv->stats_lock);
+}
+
+static void qca8386_stats_work(struct work_struct *work)
+{
+	struct qca8386_priv *priv = container_of(to_delayed_work(work), struct qca8386_priv,
+						 stats_work);
+	unsigned long link = READ_ONCE(priv->stats_link);
+	unsigned long ports = link | priv->stats_polled;
+	int port;
+
+	for_each_set_bit(port, &ports, QCA8386_NUM_PORTS)
+		qca8386_stats_update(priv, port, true);
+	priv->stats_polled = link;
+
+	schedule_delayed_work(&priv->stats_work, HZ);
+}
+
+static void qca8386_get_stats64(struct dsa_switch *ds, int port,
+				struct rtnl_link_stats64 *s)
+{
+	struct qca8386_priv *priv = ds->priv;
+	u64 c[QCA8386_NUM_STATS];
+
+	spin_lock_bh(&priv->stats_lock);
+	memcpy(c, priv->stats[port].sum, sizeof(c));
+	spin_unlock_bh(&priv->stats_lock);
+
+	s->multicast = c[QCA8386_STAT_RX_MULTI];
+	s->rx_packets = c[QCA8386_STAT_RX_UNICAST] + c[QCA8386_STAT_RX_MULTI] +
+			c[QCA8386_STAT_RX_BROAD];
+	s->tx_packets = c[QCA8386_STAT_TX_UNICAST] + c[QCA8386_STAT_TX_MULTI] +
+			c[QCA8386_STAT_TX_BROAD];
+	/* The switch counts the FCS, netdevices do not */
+	s->rx_bytes = c[QCA8386_STAT_RX_BYTES] -
+		      min(c[QCA8386_STAT_RX_BYTES], s->rx_packets * ETH_FCS_LEN);
+	s->tx_bytes = c[QCA8386_STAT_TX_BYTES] -
+		      min(c[QCA8386_STAT_TX_BYTES], s->tx_packets * ETH_FCS_LEN);
+	s->rx_crc_errors = c[QCA8386_STAT_RX_FCS_ERR];
+	s->rx_errors = s->rx_crc_errors;
+}
+
 static int qca8386_setup(struct dsa_switch *ds)
 {
 	struct qca8386_priv *priv = ds->priv;
@@ -1923,8 +2031,8 @@ static int qca8386_setup(struct dsa_switch *ds)
 	if (ret)
 		goto err_clk_disable;
 
-	/* MIB counters for ethtool -S, kept across CPU reads. Diagnostic
-	 * only: a failure here does not stop the switch.
+	/* MIB counters for ethtool -S and the netdevices, kept across CPU
+	 * reads. A failure here does not stop the switch.
 	 */
 	ret = qca8386_rmw(priv, QCA8386_REG_MIB, QCA8386_MIB_CPU_KEEP,
 			  QCA8386_MIB_CPU_KEEP);
@@ -1949,6 +2057,10 @@ static int qca8386_setup(struct dsa_switch *ds)
 	if (!val)
 		dev_warn(priv->dev,
 			 "switch core still reads back zero - core may be held in reset\n");
+
+	dsa_switch_for_each_user_port(dp, ds)
+		qca8386_stats_update(priv, dp->index, false);
+	schedule_delayed_work(&priv->stats_work, HZ);
 
 	return 0;
 
@@ -2107,6 +2219,7 @@ qca8386_phylink_mac_link_down(struct phylink_config *config, unsigned int mode,
 	struct qca8386_priv *priv = dp->ds->priv;
 
 	qca8386_port_set_status(priv, dp->index, 0);
+	clear_bit(dp->index, &priv->stats_link);
 }
 
 static void
@@ -2163,6 +2276,9 @@ qca8386_phylink_mac_link_up(struct phylink_config *config,
 	}
 
 	reg |= QCA8386_PORT_STATUS_TXMAC | QCA8386_PORT_STATUS_RXMAC;
+
+	if (dsa_port_is_user(dp))
+		set_bit(port, &priv->stats_link);
 
 	qca8386_write(priv, QCA8386_REG_PORT_STATUS(port), reg);
 }
@@ -2235,6 +2351,8 @@ static void qca8386_teardown(struct dsa_switch *ds)
 {
 	struct qca8386_priv *priv = ds->priv;
 
+	cancel_delayed_work_sync(&priv->stats_work);
+
 	if (ds->tag_8021q_ctx) {
 		rtnl_lock();
 		dsa_tag_8021q_unregister(ds);
@@ -2300,6 +2418,7 @@ static const struct dsa_switch_ops qca8386_switch_ops = {
 	.get_strings		= qca8386_get_strings,
 	.get_ethtool_stats	= qca8386_get_ethtool_stats,
 	.get_sset_count		= qca8386_get_sset_count,
+	.get_stats64		= qca8386_get_stats64,
 	.tag_8021q_vlan_add	= qca8386_tag_8021q_vlan_add,
 	.tag_8021q_vlan_del	= qca8386_tag_8021q_vlan_del,
 };
@@ -2505,7 +2624,7 @@ static struct dsa_port *qca8386_selfcheck_wan(struct qca8386_priv *priv)
 static int qca8386_selfcheck_read(struct qca8386_priv *priv,
 				  struct qca8386_selfcheck_sample *s)
 {
-	struct rtnl_link_stats64 st;
+	struct rtnl_link_stats64 st, sw = {};
 	struct dsa_port *wan;
 	u64 a, b, c, lo, hi;
 	int ret;
@@ -2533,8 +2652,10 @@ static int qca8386_selfcheck_read(struct qca8386_priv *priv,
 	ret = ret ?: qca8386_mib_read32(priv, wan->index, QCA8386_MIB_RX_GOOD_BYTE + 4, &hi);
 	if (!ret) {
 		dev_get_stats(wan->user, &st);
-		s->nd_packets = st.rx_packets;
-		s->nd_bytes = st.rx_bytes;
+		/* What the CPU received, not the counters of the switch */
+		dev_get_tstats64(wan->user, &sw);
+		s->nd_packets = sw.rx_packets;
+		s->nd_bytes = sw.rx_bytes;
 		s->nd_otherhost = st.rx_otherhost_dropped;
 	}
 	rtnl_unlock();
@@ -2824,6 +2945,8 @@ static int qca8386_sw_probe(struct mdio_device *mdiodev)
 
 	mutex_init(&priv->reg_mutex);
 	mutex_init(&priv->cpu_clk_lock);
+	spin_lock_init(&priv->stats_lock);
+	INIT_DELAYED_WORK(&priv->stats_work, qca8386_stats_work);
 	priv->tag_proto = DSA_TAG_PROTO_QCA;
 
 	ret = qca8386_read_switch_id(priv);
@@ -2904,6 +3027,7 @@ static void qca8386_sw_shutdown(struct mdio_device *mdiodev)
 	if (!priv)
 		return;
 
+	cancel_delayed_work_sync(&priv->stats_work);
 	dsa_switch_shutdown(priv->ds);
 
 	dev_set_drvdata(&mdiodev->dev, NULL);
