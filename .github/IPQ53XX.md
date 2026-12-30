@@ -19,7 +19,7 @@ based on `wifi-offload`, merged with OpenWrt main of 26 December 2026 (kernel
 |---|---|
 | Cudy WR11000 | New on this branch, ported from r33bnet's tree, not tested here |
 | Xiaomi BE6500 (RN02) | New on this branch, ported from Jun-Hyuk Kim's tree, not tested here |
-| Mercusys MR47BE v2 | Works: all ports, hardware NAT, PPPoE on a VLAN (with the separate WAN link), all three Wi-Fi bands, Direct Switch on 5 and 6 GHz |
+| Mercusys MR47BE v2 | Works: all ports, hardware NAT, PPPoE on a VLAN, all three Wi-Fi bands, Direct Switch on 5 and 6 GHz |
 | GL.iNet GL-BE6500, GL-BE9300 | From JiaY-shi's branch, not tested here |
 | Ubiquiti U7 Pro XGS | From JiaY-shi's branch, not tested here |
 
@@ -84,9 +84,9 @@ Keep 2.4 GHz at 20 MHz. He reports that 40 MHz can crash the radio firmware.
 IPQ5322, 1 GB RAM, 128 MB flash, four 2.5G ports, 2.4, 5 and 6 GHz. Only for
 **v2** (`Ver: 2.x` on the label). The v1 is an IPQ95xx router with other hardware.
 
-Pick **(separate WAN link)** in `make menuconfig` if your provider uses PPPoE or a
-VLAN. The normal image cannot offload a VLAN on the WAN, see
-[below](#separate-wan-link).
+The WAN has its [own link](#separate-wan-link) to the SoC, so PPPoE and VLANs on it
+are offloaded too. There was a second image without that link until 30 December
+2026. It was removed because this one does the same and more.
 
 The hardware details are from two community ports, which run on real routers:
 [circassion](https://github.com/circassion/openwrt-mr47be-v2) and
@@ -114,7 +114,6 @@ They have no clear licence, so they are not published here. Put them in
 
 ```
 options ath12k mlo_topology_v2=0 rx_decap_offload=1
-options ath12k_wifi7 ppe_ds_band=0
 ```
 
 - `mlo_topology_v2=0` describes the two chips to the firmware in the older format
@@ -122,12 +121,10 @@ options ath12k_wifi7 ppe_ds_band=0
 - `rx_decap_offload=1` lets the firmware turn received frames into Ethernet frames
   (ath12k 936). Firmware 1.1 can do that, but does not advertise it. Without it,
   Direct Switch leaves all uploads to the CPU.
-- `ppe_ds_band=0` keeps Direct Switch off after a start. With `5,6` it is on for 5
-  and 6 GHz. To turn it on without a restart:
 
-```sh
-echo 5,6 > /sys/module/ath12k_wifi7/parameters/ppe_ds_band; wifi down; sleep 3; wifi up
-```
+Direct Switch is then on for 5 and 6 GHz after every start. To turn it off, add the
+line `options ath12k_wifi7 ppe_ds_band=0`. `sysupgrade` keeps this file with the
+settings, so a change in the build folder has to be made on the router as well.
 
 The driver changes for firmware 1.1 (ath12k 930 to 933 and 935) and the message
 with the reason for a failed start (2003) are from LycorisWave. Set the country
@@ -138,9 +135,9 @@ Mbit/s up. The PC has a 1 Gbit/s port, the phone is a Wi-Fi 6E one:
 
 | Test | Down | Up | CPU idle |
 |---|---|---|---|
-| Wired, DHCP, normal image | 927 Mbit/s | 304 Mbit/s | 97 % |
-| Wired, DHCP, separate WAN link | 931 Mbit/s | 304 Mbit/s | 97 to 100 % |
-| **Wired, PPPoE on VLAN 35, separate WAN link** | 940 Mbit/s | 304 Mbit/s | 97 to 100 % |
+| Wired, DHCP, shared link (old image) | 927 Mbit/s | 304 Mbit/s | 97 % |
+| Wired, DHCP | 931 Mbit/s | 304 Mbit/s | 97 to 100 % |
+| **Wired, PPPoE on VLAN 35** | 940 Mbit/s | 304 Mbit/s | 97 to 100 % |
 | 5 GHz, 160 MHz, DHCP, without Direct Switch | 925 Mbit/s | | 60 % |
 | 6 GHz, 160 MHz, DHCP, without Direct Switch | 922 Mbit/s | | 61 % |
 | 6 GHz, 80 MHz, DHCP, Direct Switch | 890 Mbit/s | 280 Mbit/s | |
@@ -215,10 +212,10 @@ the SBE1V1K does. PPPoE on a VLAN takes the same path there as on the SBE1V1K.
 ### Separate WAN link
 
 All three routers with this switch have a second 2.5 Gbit/s link from the switch
-to the SoC, and their stock firmware uses it. To use it here, pick **Cudy WR11000**,
-**Xiaomi BE6500** or **Mercusys MR47BE v2** with **(separate WAN link,
-experimental)** in `make menuconfig`. **It works on the Mercusys MR47BE v2**, with
-the WAN at 1 and 2.5 Gbit/s. It has not run on the other two.
+to the SoC, and their stock firmware uses it. **It works on the Mercusys MR47BE
+v2**, with the WAN at 1 and 2.5 Gbit/s, and the image for that router always uses it.
+For the other two it has not been tested: pick **Cudy WR11000** or **Xiaomi BE6500**
+with **(separate WAN link, experimental)** in `make menuconfig`.
 
 The switch then passes the WAN jack through to PPE port 2 without a tag of its
 own, and `wan` is a port of the PPE, as on the SBE1V1K:
