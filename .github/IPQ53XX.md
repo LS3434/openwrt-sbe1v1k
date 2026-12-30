@@ -68,15 +68,17 @@ Mercusys MR47BE v2, kernel 6.18.68, 29 and 30 December 2026. The line has about
 1 Gbit/s down and 300 Mbit/s up. The PC has a 1 Gbit/s port, the phone supports
 Wi-Fi 6E. The tests with Direct Switch used fast.com, which can show short peaks.
 
-| Test | Down | Up | CPU idle |
-|---|---|---|---|
-| **Wired, PPPoE on VLAN 35** | 940 Mbit/s | 304 Mbit/s | 97 to 100% |
-| **5 GHz, PPPoE on VLAN 35, Direct Switch** | 1.2 Gbit/s | 250 Mbit/s | 92 to 97% |
-| Wired, DHCP | 931 Mbit/s | 304 Mbit/s | 97 to 100% |
-| 6 GHz, 80 MHz, DHCP, Direct Switch | 890 Mbit/s | 280 Mbit/s | |
-| 5 GHz, 160 MHz, DHCP, without Direct Switch | 925 Mbit/s | | 60% |
-| 6 GHz, 160 MHz, DHCP, without Direct Switch | 922 Mbit/s | | 61% |
-| 2.4 GHz, 20 MHz | 100 Mbit/s | 130 Mbit/s | |
+| Test | Wi-Fi firmware | Down | Up | CPU idle |
+|---|---|---|---|---|
+| **Wired, PPPoE on VLAN 35** | | 940 Mbit/s | 304 Mbit/s | 97 to 100% |
+| **5 GHz, PPPoE on VLAN 35, Direct Switch** | 1.1 | 1.2 Gbit/s | 250 Mbit/s | 92 to 97% |
+| Wired, DHCP | | 931 Mbit/s | 304 Mbit/s | 97 to 100% |
+| 5 GHz, 160 MHz, DHCP, Direct Switch | 1.4 | 980 Mbit/s | 290 Mbit/s | |
+| 6 GHz, 80 MHz, DHCP, Direct Switch | 1.4 | 930 Mbit/s | 290 Mbit/s | |
+| 5 GHz, 160 MHz, DHCP, without Direct Switch | 1.1 | 925 Mbit/s | | 60% |
+| 6 GHz, 160 MHz, DHCP, without Direct Switch | 1.1 | 922 Mbit/s | | 61% |
+| **2.4 GHz, 20 MHz** | 1.4 | 180 Mbit/s | 150 Mbit/s | |
+| 2.4 GHz, 20 MHz | 1.1 | 100 Mbit/s | 130 Mbit/s | |
 
 These are single measurements by one person. Long heavy load and many clients
 have not been tested.
@@ -144,22 +146,35 @@ label). The v1 is an IPQ95xx router with other hardware.
 
 ### Wi-Fi files
 
-**Without these files no radio starts.** They come from the stock firmware and have
+**Without these files no radio starts.** They come from the vendor firmware and have
 no clear licence, so they are not published here:
 
 | File in `files/lib/firmware/ath12k/` | What it is |
 |---|---|
-| `IPQ5332/hw1.0/` | Firmware 1.1 of the 2.4 GHz radio, and its board data (`bdwlan.b12`) as `board.bin` |
-| `QCN9274/hw2.0/` | Firmware 1.1 of the 5 and 6 GHz chip, `fw_ini_cfg.bin`, and a `board-2.bin` made from `bdwlan.b1015` |
+| `IPQ5332/hw1.0/` | Firmware of the 2.4 GHz radio (`q6_fw0.*`, `q6_fw1.*`), and the board data of this router (`bdwlan.b12`) as `board.bin` |
+| `QCN9274/hw2.0/` | Firmware of the 5 and 6 GHz chip (`amss_dualmac.bin` and `m3.bin`, packed into `firmware-2.bin`), `fw_ini_cfg.bin`, and a `board-2.bin` made from `bdwlan.b1015` |
 
-- **Use version 1.1** (`WLAN.WBE.1.1-03321`) for both. The router refuses to start
-  the newer 1.6 on the 2.4 GHz radio: `can't start rproc q6wcss: -22`.
+Use the same version for both chips:
+
+| Version | Where it comes from | Result |
+|---|---|---|
+| **1.4** (`WLAN.WBE.1.4-01734`) | TP-Link Archer BE550 **v2**, firmware 1.3.3 | **Best.** 2.4 GHz downloads are almost twice as fast |
+| 1.1 (`WLAN.WBE.1.1-03321`) | Stock firmware 1.1.11 of the MR47BE v2 | Works, 2.4 GHz is slow |
+| 1.6 | OpenWrt | Refused on 2.4 GHz: `can't start rproc q6wcss: -22` |
+
+- **Take the board data from the MR47BE v2,** also with firmware 1.4. It belongs to
+  the hardware of the router, not to the firmware. The same goes for `regdb.bin`.
+- **Never install the Archer BE550 firmware itself.** Only these files are needed. The
+  download is encrypted, and
+  [tplink_decrypt](https://github.com/sidhantgoel/tplink_decrypt) opens it.
 - **`board-2.bin` must contain only the data of this router,** under the name
   `bus=pci,qmi-chip-id=0,qmi-board-id=255,variant=Mercusys-MR47BE-v2`. The chip
   reports 255 as its board ID. With the normal `board-2.bin`, the driver takes the
   generic data for that number.
+- **Keep 2.4 GHz at 20 MHz.** Jun-Hyuk Kim reports that 40 MHz can crash the radio
+  firmware on the Xiaomi BE6500, with the same version 1.4.
 
-Firmware 1.1 also needs this in `files/etc/modules.conf`:
+Both versions were tested with this in `files/etc/modules.conf`:
 
 ```
 options ath12k mlo_topology_v2=0 rx_decap_offload=1
@@ -167,7 +182,7 @@ options ath12k mlo_topology_v2=0 rx_decap_offload=1
 
 - `mlo_topology_v2=0` describes the two chips to the firmware in the older format.
 - `rx_decap_offload=1` lets the firmware turn received frames into Ethernet frames.
-  Without it, Direct Switch leaves all uploads to the CPU.
+  With firmware 1.1, Direct Switch leaves all uploads to the CPU without it.
 
 `sysupgrade` keeps this file with the settings, so a later change in the build
 folder has to be made on the router as well.
@@ -201,10 +216,6 @@ uci add_list system.internet_led.host='9.9.9.9'    # other addresses
 uci set system.internet_led.enabled='0'            # or turn it off
 uci commit system; service internet-led restart
 ```
-
-### Known limit
-
-2.4 GHz downloads are slower than the link allows, with some lost packets.
 
 ## Cudy WR11000
 
@@ -372,9 +383,18 @@ tested there.
 
 Notes for anyone working on this chip or on a similar router.
 
-**Wi-Fi firmware 1.1**
+**Wi-Fi firmware**
 
-- **It can do more than it says.** It does not advertise the Ethernet offload, so
+- **The MR47BE v2 seems to want firmware for 2.4 GHz that TP-Link has signed.** Version
+  1.1 and the 1.4 of the Archer BE550 v2 carry a signature of Qualcomm and one of
+  TP-Link, with the same key and the same model data. Both start. The 1.6 of OpenWrt
+  has only a test signature of Qualcomm and is refused with `-22`. The firmware of the
+  5 and 6 GHz chip has no signature of TP-Link.
+- **The signature is not always at the same place.** In `q6_fw0.mdt` it is at 0x1000 in
+  version 1.1, and right behind the header in 1.4. The loader of Linux moves it there,
+  which the router refuses with 1.1, so 2002 passes the file unchanged. This may be
+  why older TP-Link firmware does not start on other IPQ5332 routers either.
+- **Version 1.1 can do more than it says.** It does not advertise the Ethernet offload, so
   the driver never asked for it. Direct Switch then worked for downloads only. When
   asked, the firmware does it (936).
 - **The generic board data hides a missing file.** The chip reports the board ID 255,
