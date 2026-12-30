@@ -1,153 +1,197 @@
-# IPQ53xx routers: work in progress
+# OpenWrt with hardware offload for IPQ53xx routers
 
-The `ipq53xx` branch is for bringing hardware offload to IPQ53xx routers,
-starting with the Cudy WR11000, the Xiaomi BE6500 and the Mercusys MR47BE v2. It is
-based on `wifi-offload`, merged with OpenWrt main of 26 December 2026 (kernel
-6.18.68). The SBE1V1K is still in it.
+NAT, PPPoE, VLAN and Wi-Fi traffic is handled by the packet engine (PPE) of the
+Qualcomm IPQ53xx instead of the CPU. That includes Direct Switch, where packets
+move between the PPE and the Wi-Fi chip without the CPU touching them. On the
+Mercusys MR47BE v2, a phone gets 1.2 Gbit/s over a PPPoE line on a VLAN while the
+CPU stays more than 90% idle.
+
+Most of this is other people's work. This branch collects it, adds what was
+missing and records what has been tested. See [Credits](#credits).
 
 > [!WARNING]
-> **Only the Mercusys MR47BE v2 has been tested with this branch so far**, by one
-> person for two days. For the other routers, all patches apply and the drivers
-> and device trees compile. Make a full backup of the flash first, above all of
-> `0:ART`. Do not flash a WR11000 without a serial console.
->
-> For the SBE1V1K, use the tested `wifi-offload` branch.
+> This is a personal test tree. It is not an official OpenWrt release and comes
+> with no support or warranty. **Only the Mercusys MR47BE v2 has been tested
+> here.** Back up the whole flash before you install anything, above all the `0:ART`
+> partition with the calibration of your router.
+
+For the Spectrum SBE1V1K (IPQ9570), see the [main README](README.md).
+
+## Contents
+
+- [Routers](#routers)
+- [Test results](#test-results)
+- [Turn on hardware offload](#turn-on-hardware-offload)
+- [Direct Switch](#direct-switch)
+- [Mercusys MR47BE v2](#mercusys-mr47be-v2)
+- [Cudy WR11000](#cudy-wr11000)
+- [Xiaomi BE6500](#xiaomi-be6500)
+- [GL.iNet and Ubiquiti](#glinet-and-ubiquiti)
+- [IPQ54xx](#ipq54xx)
+- [Separate WAN link](#separate-wan-link)
+- [Build](#build)
+- [What was added](#what-was-added)
+- [Findings](#findings)
+- [Credits](#credits)
+- [License](#license)
 
 ## Routers
 
-| Router | State |
-|---|---|
-| Cudy WR11000 | New on this branch, ported from r33bnet's tree, not tested here |
-| Xiaomi BE6500 (RN02) | New on this branch, ported from Jun-Hyuk Kim's tree, not tested here |
-| Mercusys MR47BE v2 | Works: all ports, hardware NAT, PPPoE on a VLAN, all three Wi-Fi bands, Direct Switch on 5 and 6 GHz |
-| GL.iNet GL-BE6500, GL-BE9300 | From JiaY-shi's branch, not tested here |
-| Ubiquiti U7 Pro XGS | From JiaY-shi's branch, not tested here |
-
-For IPQ54xx there are only the PPE driver patches from JiaY-shi's branch, and
-no router.
+| Router | SoC | Wi-Fi | State |
+|---|---|---|---|
+| **Mercusys MR47BE v2** | IPQ5322 | 2.4, 5, 6 GHz | **Tested, works.** [Needs Wi-Fi files](#wi-fi-files) that are not in this tree |
+| Cudy WR11000 | IPQ5322 | 2.4, 5, 6 GHz | Compiles, not tested here |
+| Xiaomi BE6500 (RN02) | IPQ5312 | 2.4, 5 GHz | Compiles, not tested here |
+| GL.iNet GL-BE6500 | IPQ53xx | 2.4, 5 GHz | From JiaY-shi's branch, not tested here |
+| GL.iNet GL-BE9300 | IPQ53xx | 2.4, 5, 6 GHz | From JiaY-shi's branch, not tested here |
+| Ubiquiti UniFi U7 Pro XGS | IPQ53xx | 2.4, 5, 6 GHz | From JiaY-shi's branch, not tested here |
 
 The Xiaomi BE6500 and the GL.iNet GL-BE6500 are different routers. Take care to
 pick the right one in `make menuconfig`.
 
-## Cudy WR11000
+**What works, on the Mercusys MR47BE v2:**
 
-The port is by [r33bnet](https://github.com/r33bnet/openwrt/tree/cudy-wr11000),
-who runs it on a real router. His
-[README](https://github.com/r33bnet/openwrt/blob/cudy-wr11000/docs/cudy-wr11000/README.md)
-describes the hardware, the backup, the installation over serial and TFTP and
-the way back to the stock firmware.
+| Feature | State |
+|---|---|
+| Hardware NAT, IPv4 | Works |
+| PPPoE on a VLAN, in hardware | Works, with the WAN at 2.5 Gbit/s |
+| Wi-Fi on all three bands | Works, 160 MHz on 5 and 6 GHz |
+| Direct Switch on 5 and 6 GHz, both directions | Works |
+| Direct Switch on 2.4 GHz | [Not possible so far](#findings) |
+| IPv6 offload, PPPoE without a VLAN | Not tested |
+| Multi-link (MLO) networks | Not tested |
 
-What differs here:
+## Test results
 
-- **Base:** JiaY-shi's IPQ53xx, PPE and ath12k patches are used instead of the
-  ones in r33bnet's tree.
-- **Board data:** this ath12k picks it by `qcom,calibration-variant`, so the two
-  board files got additional names. The data is unchanged.
-- **Switch driver:** the QCA8386 driver is now Jun-Hyuk Kim's version from his
-  Xiaomi BE6500 tree. It marks frames with ordinary VLAN tags, which the PPE can
-  read. r33bnet's fix for the clock of the CPU port is kept.
-- **0606** no longer lets the kernel switch the clock output off on boards that
-  do not use it.
-- **0607** goes back to an older SPI-NAND page sequence. It also changes the
-  driver for the GL-BE6500, which has the same kind of flash.
+Mercusys MR47BE v2, kernel 6.18.68, 29 and 30 December 2026. The line has about
+1 Gbit/s down and 300 Mbit/s up. The PC has a 1 Gbit/s port, the phone supports
+Wi-Fi 6E. The tests with Direct Switch used fast.com, which can show short peaks.
 
-## Xiaomi BE6500
+| Test | Down | Up | CPU idle |
+|---|---|---|---|
+| **Wired, PPPoE on VLAN 35** | 940 Mbit/s | 304 Mbit/s | 97 to 100% |
+| **5 GHz, PPPoE on VLAN 35, Direct Switch** | 1.2 Gbit/s | 250 Mbit/s | 92 to 97% |
+| Wired, DHCP | 931 Mbit/s | 304 Mbit/s | 97 to 100% |
+| 6 GHz, 80 MHz, DHCP, Direct Switch | 890 Mbit/s | 280 Mbit/s | |
+| 5 GHz, 160 MHz, DHCP, without Direct Switch | 925 Mbit/s | | 60% |
+| 6 GHz, 160 MHz, DHCP, without Direct Switch | 922 Mbit/s | | 61% |
+| 2.4 GHz, 20 MHz | 100 Mbit/s | 130 Mbit/s | |
 
-The port is by [Jun-Hyuk Kim](https://github.com/junkim0215/openwrt/tree/be6500-hwoffload),
-who runs it on a real router. IPQ5312, 512 MB RAM, 128 MB flash, four 2.5G ports,
-2.4 GHz and 5 GHz. No 6 GHz and no USB.
+These are single measurements by one person. Long heavy load and many clients
+have not been tested.
 
-[His page](https://github.com/junkim0215/xiaomi-be6500-openwrt) describes how to
-get root SSH on the stock firmware, the installation without a serial console and
-the way back. OpenWrt goes to the second slot (`rootfs_1`) with the
-`squashfs-factory.ubi` file. The stock firmware in the first slot is not touched,
-and U-Boot goes back to it if OpenWrt does not start.
+## Turn on hardware offload
 
-What differs here:
+Both options are needed. With only `flow_offloading_hw` set, all traffic still
+goes through the CPU.
 
-- **2.4 GHz firmware:** it is in the image, there is nothing to download. It is
-  version 1.6-01270. He tested 1.4-01734, so watch this radio first.
-- **Wi-Fi:** the two radios are set up as on the GL-BE6500, which has the same
-  chips, with the memory layout of the WR11000. JiaY-shi's ath12k recovers from
-  firmware crashes itself, so his recovery script is left out.
-- **Board data:** his files with additional names. The data is unchanged.
-- **0615:** some units have a flash chip that asks for 1-bit ECC. The controller
-  can only do 4 or 8 bits, so it uses 4 for them.
-- **Left out:** his offload boot guard and status tool, which need his PPE flow
-  engine, and his default for packet steering. He measured more speed without
-  offload with `packet_steering` set to `2`.
+```sh
+uci set firewall.@defaults[0].flow_offloading='1'
+uci set firewall.@defaults[0].flow_offloading_hw='1'
+uci commit firewall
+service firewall restart
+```
 
-Keep 2.4 GHz at 20 MHz. He reports that 40 MHz can crash the radio firmware.
+To check it, start a download and run:
+
+```sh
+head /sys/kernel/debug/ppe/flows
+```
+
+`bound:1` means that the offload is on. `unsupported` and `failed` should stay at
+0. The table has room for 2048 flows, and one connection takes two of them.
+
+`luci-app-ppe-status` shows the use of the table on the LuCI overview page. It is
+not selected by default: `make menuconfig` → LuCI → Applications.
+
+## Direct Switch
+
+With ordinary offload, the CPU still passes every packet to and from Wi-Fi once.
+With Direct Switch, the PPE and the Wi-Fi chip share their rings.
+
+It is on by default for the Wi-Fi chip on PCIe, which has the 5 GHz and, on
+tri-band routers, the 6 GHz radio. It needs hardware offload to be on. To change
+the bands for clients that connect afterwards:
+
+```sh
+echo 0 > /sys/module/ath12k_wifi7/parameters/ppe_ds_band      # off
+echo 5,6 > /sys/module/ath12k_wifi7/parameters/ppe_ds_band    # 5 and 6 GHz
+wifi down; sleep 3; wifi up
+```
+
+To keep it off after a restart, add `options ath12k_wifi7 ppe_ds_band=0` to
+`/etc/modules.conf`.
+
+To see whether it is used:
+
+```sh
+dmesg | grep -i "direct switch active"     # one line per client that connects
+cat /sys/kernel/debug/ppe/direct_switch
+```
+
+`down_desc` counts packets to Wi-Fi clients and `up_desc` packets from them.
+`faulted` should be 0. `refill_fail` may grow: packets had to wait for a slower
+client, they were not lost.
+
+Clients that use several links at once (MLO) get hardware NAT, but no Direct
+Switch.
 
 ## Mercusys MR47BE v2
 
-IPQ5322, 1 GB RAM, 128 MB flash, four 2.5G ports, 2.4, 5 and 6 GHz. Only for
-**v2** (`Ver: 2.x` on the label). The v1 is an IPQ95xx router with other hardware.
+IPQ5322, 1 GB RAM, 128 MB flash, four 2.5G ports. Only for **v2** (`Ver: 2.x` on the
+label). The v1 is an IPQ95xx router with other hardware.
 
-The WAN has its [own link](#separate-wan-link) to the SoC, so PPPoE and VLANs on it
-are offloaded too. There was a second image without that link until 30 December
-2026. It was removed because this one does the same and more.
+### Wi-Fi files
 
-The hardware details are from two community ports, which run on real routers:
-[circassion](https://github.com/circassion/openwrt-mr47be-v2) and
-[LycorisWave](https://github.com/LycorisWave/openwrt-mr47be-v2). The switch and
-the PPE are set up as on the two routers above, because those ports have no
-hardware offload.
+**Without these files no radio starts.** They come from the stock firmware and have
+no clear licence, so they are not published here:
 
-**Wi-Fi needs files that are not in this tree.** Without them neither radio starts:
+| File in `files/lib/firmware/ath12k/` | What it is |
+|---|---|
+| `IPQ5332/hw1.0/` | Firmware 1.1 of the 2.4 GHz radio, and its board data (`bdwlan.b12`) as `board.bin` |
+| `QCN9274/hw2.0/` | Firmware 1.1 of the 5 and 6 GHz chip, `fw_ini_cfg.bin`, and a `board-2.bin` made from `bdwlan.b1015` |
 
-- the 1.1 firmware of both radios (`WLAN.WBE.1.1-03321`). The chip refuses to
-  start version 1.6 from the `ath12k-firmware-ipq5332` package on the 2.4 GHz
-  radio: `can't start rproc q6wcss: -22`.
-- the board data, `bdwlan.b12` (2.4 GHz, as `board.bin`) and `bdwlan.b1015` (5
-  and 6 GHz), and `fw_ini_cfg.bin` for 6 GHz.
+- **Use version 1.1** (`WLAN.WBE.1.1-03321`) for both. The router refuses to start
+  the newer 1.6 on the 2.4 GHz radio: `can't start rproc q6wcss: -22`.
+- **`board-2.bin` must contain only the data of this router,** under the name
+  `bus=pci,qmi-chip-id=0,qmi-board-id=255,variant=Mercusys-MR47BE-v2`. The chip
+  reports 255 as its board ID. With the normal `board-2.bin`, the driver takes the
+  generic data for that number.
 
-**The board data for 5 and 6 GHz has to be in a `board-2.bin`** that replaces the
-normal one, under the name
-`bus=pci,qmi-chip-id=0,qmi-board-id=255,variant=Mercusys-MR47BE-v2`. A `board.bin`
-is not enough: the chip reports 255 as its board ID, and the driver then takes the
-generic data for that number from the normal `board-2.bin`.
-
-They have no clear licence, so they are not published here. Put them in
-`files/lib/firmware/ath12k/` of the build folder, together with this
-`files/etc/modules.conf`:
+Firmware 1.1 also needs this in `files/etc/modules.conf`:
 
 ```
 options ath12k mlo_topology_v2=0 rx_decap_offload=1
 ```
 
-- `mlo_topology_v2=0` describes the two chips to the firmware in the older format
-  (ath12k 934).
-- `rx_decap_offload=1` lets the firmware turn received frames into Ethernet frames
-  (ath12k 936). Firmware 1.1 can do that, but does not advertise it. Without it,
-  Direct Switch leaves all uploads to the CPU.
+- `mlo_topology_v2=0` describes the two chips to the firmware in the older format.
+- `rx_decap_offload=1` lets the firmware turn received frames into Ethernet frames.
+  Without it, Direct Switch leaves all uploads to the CPU.
 
-Direct Switch is then on for 5 and 6 GHz after every start. To turn it off, add the
-line `options ath12k_wifi7 ppe_ds_band=0`. `sysupgrade` keeps this file with the
-settings, so a change in the build folder has to be made on the router as well.
+`sysupgrade` keeps this file with the settings, so a later change in the build
+folder has to be made on the router as well.
 
-The driver changes for firmware 1.1 (ath12k 930 to 933 and 935) and the message
-with the reason for a failed start (2003) are from LycorisWave. Set the country
-before turning the radios on, the firmware keeps 5 and 6 GHz off without it.
+### Install
 
-Measured on 29 and 30 December 2026 on a line with about 1 Gbit/s down and 300
-Mbit/s up. The PC has a 1 Gbit/s port, the phone is a Wi-Fi 6E one:
+1. Install [LycorisWave's build](https://github.com/LycorisWave/openwrt-mr47be-v2)
+   with his installer. It goes to the slot that is not in use, and the stock
+   firmware stays in the other one.
+2. Back up all partitions over SSH, above all `0:art` and `tp_data`. They hold the
+   calibration and the MAC addresses of this one router. Copy the backup to a PC.
+3. Flash the `squashfs-sysupgrade.bin` from this branch without keeping the settings
+   (`sysupgrade -n`). It replaces the slot that is running.
+4. Set the country before turning the radios on. The firmware keeps 5 and 6 GHz off
+   without it.
 
-| Test | Down | Up | CPU idle |
-|---|---|---|---|
-| Wired, DHCP, shared link (old image) | 927 Mbit/s | 304 Mbit/s | 97 % |
-| Wired, DHCP | 931 Mbit/s | 304 Mbit/s | 97 to 100 % |
-| **Wired, PPPoE on VLAN 35** | 940 Mbit/s | 304 Mbit/s | 97 to 100 % |
-| 5 GHz, 160 MHz, DHCP, without Direct Switch | 925 Mbit/s | | 60 % |
-| 6 GHz, 160 MHz, DHCP, without Direct Switch | 922 Mbit/s | | 61 % |
-| 6 GHz, 80 MHz, DHCP, Direct Switch | 890 Mbit/s | 280 Mbit/s | |
-| **5 GHz, PPPoE on VLAN 35, Direct Switch** | 1.2 Gbit/s | 250 Mbit/s | 92 to 97 % |
-| 2.4 GHz, 20 MHz | 100 Mbit/s | 130 Mbit/s | |
+**Back to the stock firmware:** `fw_setenv tp_boot_idx 0` and reboot, if it is in the
+first slot. If the router does not start, hold Reset while turning it on, for 10 to
+25 seconds, and upload the official firmware on the recovery page.
 
-The front LED is green with an internet connection and orange without, as in the
-stock firmware. To find out, the router pings 1.1.1.1, and 8.8.8.8 or an IPv6
-address if there is no answer, every 15 seconds. To use other addresses, or to turn
-it off (the LED is then green when the router has started):
+### Front LED
+
+It is green with an internet connection and orange without, as in the stock
+firmware. To find out, the router pings 1.1.1.1 every 15 seconds, and 8.8.8.8 or an
+IPv6 address if there is no answer. To use other addresses or turn it off:
 
 ```sh
 uci set system.internet_led=internet_led
@@ -156,83 +200,98 @@ uci set system.internet_led.enabled='0'            # or turn it off
 uci commit system; service internet-led restart
 ```
 
-Known limits:
+### Known limits
 
-- **2.4 GHz:** no Direct Switch. This radio is part of the SoC. Qualcomm's own
-  driver, as found in the stock firmware of the Xiaomi BE6500, also has Direct
-  Switch for the PCIe radio only, and its device tree has no interrupts for it on
-  the 2.4 GHz radio. Hardware NAT works, and the CPU stays above 90 % idle.
-- **2.4 GHz downloads** are slower than the link allows, with some lost packets.
+- 2.4 GHz downloads are slower than the link allows, with some lost packets.
+- The front LED, the names of the radios in LuCI and the fix for 5 GHz on radar
+  channels (612) are new and have not been confirmed on the router yet.
 
-Installation:
+## Cudy WR11000
 
-1. Install LycorisWave's build with his installer. It goes to the slot that is not
-   in use, and the stock firmware stays in the other one.
-2. Back up all partitions over SSH, above all `0:art` and `tp_data`. They hold the
-   calibration and the MAC addresses of this one router.
-3. Install the `squashfs-sysupgrade.bin` from this branch, without keeping the
-   settings. It replaces the slot that is running.
+> [!CAUTION]
+> Do not flash it without a serial console. This branch has never run on it.
 
-To go back to the stock firmware, set the other slot with
-`fw_setenv tp_boot_idx 0` (or `1`) and reboot.
+The port is by [r33bnet](https://github.com/r33bnet/openwrt/tree/cudy-wr11000), who
+runs it on a real router. His
+[README](https://github.com/r33bnet/openwrt/blob/cudy-wr11000/docs/cudy-wr11000/README.md)
+describes the hardware, the backup, the installation over serial and TFTP and the
+way back to the stock firmware.
 
-The two ports disagree on the order of the LAN sockets. This one follows
-circassion: LAN1 is switch port 4, LAN2 port 3, LAN3 port 2, which is right. The
-LEDs of LAN1 and LAN3 are the other way around than in both ports.
+What differs here:
 
-## Hardware offload on routers with the QCA8386
+- JiaY-shi's IPQ53xx, PPE and ath12k patches are used instead of the ones in
+  r33bnet's tree.
+- The QCA8386 switch driver is Jun-Hyuk Kim's version, which marks frames with
+  ordinary VLAN tags that the PPE can read. r33bnet's clock fix is kept.
+- 0607 goes back to an older SPI-NAND page sequence. It also changes the driver for
+  the GL-BE6500, which has the same kind of flash.
 
-The code for wired NAT and PPPoE is in, and tested on the Mercusys MR47BE v2 only.
-On all three routers LAN and WAN are ports of the same switch, and share one 2.5
-Gbit/s link to the SoC in the normal image. That needed:
+## Xiaomi BE6500
 
-- **VLAN tags from the switch** (`tag_8021q`), set in the device trees.
-- **0613:** LAN and WAN each get their own interface and MAC address in the PPE.
-  Before, both used the one of the shared port.
-- **0614:** PPPoE on a switch port. The PPE treats it like PPPoE on a VLAN, with
-  the tag of the switch as the VLAN.
-- **2001-02:** fixes a kernel crash in the VLAN tagger with flow offload.
-- **0610 to 0612:** a more reliable start of the switch and of its link to the
-  SoC. 0612 only acts on IPQ53xx.
+IPQ5312, 512 MB RAM, 128 MB flash, four 2.5G ports. No 6 GHz and no USB.
 
-Jun-Hyuk Kim measured about 2 Gbit/s at 1 % CPU on the Xiaomi BE6500. He
-uses a different PPE flow engine, so his result does not apply to this branch.
+The port is by [Jun-Hyuk Kim](https://github.com/junkim0215/openwrt/tree/be6500-hwoffload),
+who runs it on a real router. [His page](https://github.com/junkim0215/xiaomi-be6500-openwrt)
+describes how to get root SSH on the stock firmware, the installation without a
+serial console and the way back. OpenWrt goes to the second slot (`rootfs_1`) with
+the `squashfs-factory.ubi` file. The stock firmware in the first slot is not
+touched, and U-Boot goes back to it if OpenWrt does not start.
 
-| Traffic | Normal image | Separate WAN link |
+What differs here:
+
+- **2.4 GHz firmware:** version 1.6-01270 is in the image, there is nothing to
+  download. He tested 1.4-01734, so watch this radio first.
+- **Offload:** JiaY-shi's PPE flow engine instead of his. His boot guard and status
+  tool belong to that engine and are left out.
+- **Recovery:** ath12k recovers from firmware crashes itself, so his script for that
+  is left out.
+- **0615:** some units have a flash chip that asks for 1-bit ECC. The controller can
+  only do 4 or 8 bits, so it uses 4 for them.
+
+Keep 2.4 GHz at 20 MHz. He reports that 40 MHz can crash the radio firmware.
+
+## GL.iNet and Ubiquiti
+
+The GL-BE6500, the GL-BE9300 and the UniFi U7 Pro XGS come unchanged from
+[JiaY-shi's branch](https://github.com/JiaY-shi/openwrt/tree/flint3e-support). Please
+look there for installation. The two GL.iNet routers have a WAN port of their own on
+the SoC, so PPPoE on a VLAN takes the same path as on the SBE1V1K.
+
+## IPQ54xx
+
+**There are no images for IPQ54xx routers yet.** The PPE driver in this branch knows
+the IPQ5424, but there is no `ipq54xx` target and no router.
+
+[OpenWrt PR #27342](https://github.com/openwrt/openwrt/pull/27342) by Alan Gao adds
+both: the IPQ5424 platform with Ethernet and Wi-Fi, and the Wallys DR5424S. Once that
+is in OpenWrt, the offload can be tried on top of it. Nobody has tested that with
+this branch.
+
+## Separate WAN link
+
+The Mercusys MR47BE v2, the Cudy WR11000 and the Xiaomi BE6500 have the same switch, a
+QCA8386, with all four sockets. It has two 2.5 Gbit/s links to the SoC. There are two
+ways to use them:
+
+| | One shared link | Separate WAN link |
 |---|---|---|
-| WAN with DHCP or a static address, IPv4 | Hardware offload | Hardware offload |
-| The same with IPv6 | Expected, not tested | Expected, not tested |
-| WAN with PPPoE, no VLAN | Expected, not tested | Expected, not tested |
-| WAN on a VLAN (`wan.35`) with PPPoE | CPU: the frames have two tags, the switch's and the VLAN's | Hardware offload |
-| Bridge with VLAN filtering | Not supported by the switch driver | Not supported by the switch driver |
+| Used by | Cudy WR11000, Xiaomi BE6500 | Mercusys MR47BE v2 |
+| `wan` is | a port of the switch | a port of the PPE |
+| WAN with DHCP | Hardware offload | Hardware offload |
+| PPPoE without a VLAN | Hardware offload, not tested | Hardware offload, not tested |
+| VLAN on the WAN, with or without PPPoE | CPU, as the frames have two tags | Hardware offload |
+| Bandwidth | 2.5 Gbit/s for LAN and WAN together | 2.5 Gbit/s each |
 
-The GL.iNet GL-BE6500 and GL-BE9300 have a WAN port of their own on the SoC, as
-the SBE1V1K does. PPPoE on a VLAN takes the same path there as on the SBE1V1K.
+It works on the Mercusys MR47BE v2 with the WAN at 1 and 2.5 Gbit/s. For the other two
+there is a second image, **(separate WAN link, experimental)** in `make menuconfig`,
+which has not been tested. Both images can be installed over each other with
+`sysupgrade`. Try the normal one first.
 
-### Separate WAN link
+How it is done: the switch driver connects switch ports 1 and 5 to each other only
+(`qca,wan-ethernet`, `qca,wan-port`), 0616 starts the second link and keeps it at 2.5
+Gbit/s for every speed of the socket, and 0617 makes the PPE driver wait for the PHY.
 
-All three routers with this switch have a second 2.5 Gbit/s link from the switch
-to the SoC, and their stock firmware uses it. **It works on the Mercusys MR47BE
-v2**, with the WAN at 1 and 2.5 Gbit/s, and the image for that router always uses it.
-For the other two it has not been tested: pick **Cudy WR11000** or **Xiaomi BE6500**
-with **(separate WAN link, experimental)** in `make menuconfig`.
-
-The switch then passes the WAN jack through to PPE port 2 without a tag of its
-own, and `wan` is a port of the PPE, as on the SBE1V1K:
-
-- PPPoE and VLANs on the WAN, also both together, take the same offload path as
-  on the SBE1V1K.
-- WAN and LAN have 2.5 Gbit/s each.
-- The WAN jack stays the same, and `ethtool wan` shows its real speed.
-
-How it is done: the switch driver connects switch ports 1 and 5 to each other
-only (`qca,wan-ethernet`, `qca,wan-port`), 0616 starts the second link in the
-switch and keeps it at 2.5 Gbit/s for every speed of the jack, and 0617 makes the
-PPE driver wait for the PHY.
-
-Test it after the normal image works. Both images can be installed over each
-other with `sysupgrade`. If the WAN stays down, LAN and Wi-Fi should still work.
-Useful output:
+If the WAN does not work, this output helps:
 
 ```sh
 cat /sys/kernel/debug/qca8386/ports    # wan_link, and ports 1 and 5
@@ -240,117 +299,144 @@ ethtool wan
 dmesg | grep -iE 'qca8386|qca8084|PCS0|port 5'
 ```
 
-On the Xiaomi BE6500 the second link was found in the stock firmware 1.0.42. Its
-device tree sets switch ports 0 and 5 to 2.5 Gbit/s, and it sends two sockets over
-each link. It does not give one link to the WAN, as is done here.
-
-Order of the tests on a router that has not run this branch yet:
-
-1. Boot the normal image and check Ethernet, Wi-Fi and installing, with offload off.
-2. Try hardware NAT with DHCP. `/sys/kernel/debug/qca8386/ports` shows the state of
-   the switch.
-3. Try the image with the separate WAN link, first with DHCP, then with PPPoE.
-4. Then Direct Switch.
-
-## Changes for all routers
-
-These are also for the SBE1V1K, and will move to `wifi-offload` once they are
-tested there. 0619, 927 and 611 are from
-[VIKINGYFY's tree](https://github.com/VIKINGYFY/immortalwrt), adapted to this one.
-
-- **0619:** the PPE hands the packets that open and close a TCP connection to the
-  CPU. Before, it forwarded them itself, and closed connections stayed in the
-  offload table until they had been idle for long enough.
-- **ath12k 927 and mac80211 611:** traffic that a Wi-Fi client sends over Direct
-  Switch is counted for the client, with the right receive rate. Before, `iw`
-  could show 6 Mbit/s. Clients that use several links at once (MLO) are not
-  included, they do not use Direct Switch.
-- **ath12k 928 and 0620:** the interrupts of the Wi-Fi radios and of Direct Switch
-  are spread over the CPU cores, with a different core for each radio. Before, all
-  of them ran on core 0. The same placement, set by hand, ran on the SBE1V1K
-  during a speed test on 5 GHz. The patches themselves have not run on a router.
-  On IPQ53xx, JiaY-shi's `40-smp-affinity` script runs later and keeps the PCIe
-  radio on cores 2 and 3, as he set it up, so there only 0620 has an effect.
-
-- **mac80211 612:** a 5 GHz network on a DFS channel (160 MHz on channel 36
-  includes some) went down one minute after another network was turned on. ath12k
-  sets the same country rules again for every new network, and the kernel then
-  forgot that the channel had been checked for radar. Before that, hostapd logged
-  `Failed to set beacon parameters` every 6 seconds. Seen on the Mercusys MR47BE
-  v2, the fix has not been tested yet.
-
-To test, run an upload from a phone on 5 or 6 GHz and look at `rx bytes` and
-`rx bitrate`, then open and close many web pages:
-
-```sh
-iw dev                                             # names of the interfaces
-iw dev phy0.1-ap0 station dump | grep -E 'Station|rx (bytes|bitrate)'
-grep -c HW_OFFLOAD /proc/net/nf_conntrack          # should fall again soon
-grep -E 'DP_EXT_IRQ|qcom-ppe-ds' /proc/interrupts  # not only in the CPU0 column
-```
-
-## New from JiaY-shi (28 December 2026)
-
-The new commits of his `flint3e-support` branch are included:
-
-- **0546 and 0547:** Direct Switch traffic from Wi-Fi clients that ends up at the
-  CPU is counted on the network interface. The totals for each virtual port are
-  in `direct_switch`, see below. Written for IPQ53xx, not checked on the SBE1V1K.
-- **0550 to 0559 (`crypto-safexcel`) and 2000-22:** the crypto engine of the
-  IPQ53xx. It can speed up IPsec, but not WireGuard. The module is not selected by
-  default here: `make menuconfig` → Kernel modules → Cryptographic API modules →
-  `kmod-crypto-hw-safexcel`.
-- **ath12k 908-01 to 908-04 and hostapd:** an access point with several links can
-  tell its clients to leave a link for a while. Only on IPQ53xx, and only when both
-  radios run firmware 1.6, so not on the Mercusys MR47BE v2.
-- **ath12k 907-10 and 907-11:** fixes for a router that is itself a Wi-Fi client
-  on several links.
-
-```sh
-cat /sys/kernel/debug/ppe/direct_switch            # Direct Switch and its counters
-lsmod | grep safexcel                              # is the crypto engine loaded
-grep -B1 -A3 safexcel /proc/crypto                 # what it offers
-```
-
-## Offload usage in LuCI
-
-The package `luci-app-ppe-status` adds a section to the LuCI overview page. It
-shows how full the flow table of the PPE is, and how many of the flows are IPv4
-and IPv6. One connection takes two flows, one for each direction. It is not
-selected by default: `make menuconfig` → LuCI → Applications. The idea is from
-[VIKINGYFY's tree](https://github.com/VIKINGYFY/immortalwrt), the code is not.
+Bridges with VLAN filtering are not supported by the switch driver.
 
 ## Build
 
+Install the
+[OpenWrt build requirements](https://openwrt.org/docs/guide-developer/toolchain/install-buildsystem)
+first.
+
 ```sh
-./scripts/feeds update -a && ./scripts/feeds install -a
+git clone -b ipq53xx https://github.com/LS3434/openwrt-sbe1v1k.git openwrt-ipq53xx
+cd openwrt-ipq53xx
+
+./scripts/feeds update -a
+./scripts/feeds install -a
+
 make menuconfig   # Qualcomm Atheros 802.11be → IPQ53xx → your router
 make -j$(nproc)
 ```
 
+The images end up in `bin/targets/qualcommbe/ipq53xx/`. For the Mercusys MR47BE v2,
+add the [Wi-Fi files](#wi-fi-files) before the last step.
+
+## What was added
+
+The base is the `wifi-offload` branch of this repository, with OpenWrt main of 26
+December 2026 and [JiaY-shi's](https://github.com/JiaY-shi/openwrt/tree/flint3e-support)
+changes up to 28 December 2026.
+
+### Ethernet and offload
+
+In [`target/linux/qualcommbe/patches-6.18`](../target/linux/qualcommbe/patches-6.18):
+
+| Patch | What it does | Author |
+|---|---|---|
+| 0600 | Lets the CPU do the checksum of frames the PPE cannot read | Kamil Bienkiewicz |
+| 0601 to 0603 | QCA8386 switch driver and the start of its PHYs | louij2, driver extended by Jun-Hyuk Kim |
+| 0604 to 0607, 0609, 0618 | Clock, flash and memory fixes | r33bnet |
+| 0610 to 0612 | More reliable start of the switch and of its link to the SoC | Jun-Hyuk Kim |
+| 0613 | Gives LAN and WAN their own interface and MAC address in the PPE when they share a link | This project |
+| 0614 | Offloads PPPoE on a port of the switch | This project |
+| 0615 | Uses 4-bit ECC for flash chips that ask for less | George Moussalem |
+| 0616, 0617 | The separate WAN link | This project |
+| 0619 | Hands the packets that open and close a TCP connection to the CPU, so that closed connections leave the offload table | VIKINGYFY |
+| 0620 | Spreads the Direct Switch interrupts over the CPU cores | This project |
+| 2000-22, crypto 0550 to 0559 | The crypto engine, for IPsec. The module `kmod-crypto-hw-safexcel` is not selected by default | JiaY-shi |
+| 2001-02 | Fixes a kernel crash in the VLAN tagger with flow offload | Jun-Hyuk Kim |
+| 2002, 2003 | Loads the older 2.4 GHz firmware of the MR47BE v2, and reports why a processor does not start | LycorisWave |
+
+### Wi-Fi
+
+In [`package/kernel/mac80211/patches`](../package/kernel/mac80211/patches):
+
+| Patch | What it does | Author |
+|---|---|---|
+| ath12k 908-01 to 908-04 | An access point with several links can tell its clients to leave one for a while. Needs firmware 1.6 on both chips | JiaY-shi |
+| ath12k 921, 923 to 926 | Country, memory and statistics fixes | r33bnet |
+| ath12k 927, mac80211 611 | Counts what clients send over Direct Switch | VIKINGYFY |
+| ath12k 928 | Spreads the Wi-Fi interrupts over the CPU cores | Christopher Griffin |
+| ath12k 930 to 933 | Support for firmware 1.1 | LycorisWave |
+| ath12k 934 | The parameter `mlo_topology_v2` | This project |
+| ath12k 935 | Uses three transmit rings on the 2.4 GHz radio | LycorisWave |
+| ath12k 936 | The parameter `rx_decap_offload` | This project, after an idea of LycorisWave |
+| mac80211 612 | Keeps a 5 GHz network on a radar channel running when another network is turned on | This project |
+| [iwinfo 103, 104](../package/network/utils/iwinfo/patches) | Shows the right chip name for each radio in LuCI | This project |
+
+Most of these will move to the `wifi-offload` branch for the SBE1V1K once they are
+tested there.
+
+## Findings
+
+Notes for anyone working on this chip or on a similar router.
+
+**Wi-Fi firmware 1.1**
+
+- **It can do more than it says.** It does not advertise the Ethernet offload, so
+  the driver never asked for it. Direct Switch then worked for downloads only. When
+  asked, the firmware does it (936).
+- **The generic board data hides a missing file.** The chip reports the board ID 255,
+  and the normal `board-2.bin` has an entry for it. The radio starts, but with the
+  data of another board.
+
+**Radios**
+
+- **Direct Switch on 2.4 GHz would have to be invented.** This radio is part of the
+  SoC. Qualcomm's own driver, as found in the stock firmware of the Xiaomi BE6500,
+  has Direct Switch for the PCIe chip only, and its device tree has no interrupts for
+  it on the 2.4 GHz radio. The CPU was 97% idle at 100 Mbit/s without it.
+- **A 5 GHz network on a radar channel went down one minute after another network was
+  turned on.** ath12k sets the same country rules again for every new network. The
+  kernel then forgot that the channel had been checked for radar. hostapd logged
+  `Failed to set beacon parameters` every 6 seconds, and after 60 seconds the kernel
+  stopped the network. 160 MHz on channel 36 includes radar channels. 612 leaves the
+  channels alone if the rules are the same.
+- **The interrupt of the fourth transmit ring hardly ever fires** on the 2.4 GHz
+  radio: 267 times, against 4039 to 7193 for the others. LycorisWave found this, and
+  three rings avoid it (935).
+
+**Ethernet**
+
+- **A second tag stops the offload.** On a shared link, the switch marks frames with a
+  VLAN tag of its own. A VLAN on the WAN then makes two tags. With the separate WAN
+  link there is only the one of the provider.
+- **Watch the speed of the port.** A download of 94 Mbit/s on any band means that a
+  cable has fallen back to 100 Mbit/s: `cat /sys/class/net/wan/speed`.
+
 ## Credits
 
-- **[r33bnet](https://github.com/r33bnet)** wrote the WR11000 port: device tree,
-  installation, clock, flash and memory fixes (0609, 0618), and the ath12k fixes
-  921 to 926.
-- **[louij2](https://github.com/louij2/linksys-spnmx57-openwrt)** published the
-  QCA8386 switch driver and PHY patches, made for the Linksys SPNMX57
-  (OpenWrt PR #25902).
-- **[Jun-Hyuk Kim](https://github.com/junkim0215/openwrt/tree/be6500-hwoffload)**
-  added the VLAN tags to the QCA8386 driver, found the settings of the switch by
-  measuring on a Xiaomi BE6500, and wrote 0610 to 0612 and 2001-02. The Xiaomi
-  BE6500 port is his too.
-- **[circassion](https://github.com/circassion/openwrt-mr47be-v2)** and
-  **[LycorisWave](https://github.com/LycorisWave/openwrt-mr47be-v2)** worked out the
-  hardware of the Mercusys MR47BE v2. The loader fix (2002) and the changes for
-  Wi-Fi firmware 1.1 (930 to 933, 935, 2003) are from LycorisWave.
-- **[VIKINGYFY](https://github.com/VIKINGYFY/immortalwrt)** wrote the TCP fix (0619)
-  and the Direct Switch receive counters (927 and 611).
-- **Christopher Griffin** wrote the patch that spreads the Wi-Fi interrupts (928).
-- **George Moussalem** wrote the ECC default (0615).
-- **Kamil Bienkiewicz** wrote the checksum fallback (0600).
-- **[JiaY-shi](https://github.com/JiaY-shi)** wrote the IPQ53xx support this
-  builds on, and the crypto engine support.
+Thank you to everyone whose work made this possible.
 
-The port to this tree was made with **Claude**, an AI model by Anthropic. The
-[main README](README.md#credits) lists everyone else.
+- **[JiaY-shi](https://github.com/JiaY-shi)** wrote the IPQ53xx support this builds on,
+  Direct Switch and the crypto engine support.
+- **Kenneth Kasilag** ([hurrian](https://github.com/hurrian)) wrote the PPE offload
+  itself, proposed for OpenWrt in
+  [PR #24178](https://github.com/openwrt/openwrt/pull/24178).
+- **[r33bnet](https://github.com/r33bnet)** wrote the Cudy WR11000 port and many of the
+  fixes for it.
+- **[Jun-Hyuk Kim](https://github.com/junkim0215)** wrote the Xiaomi BE6500 port, added
+  the VLAN tags to the switch driver and found the settings of the switch by
+  measuring.
+- **[louij2](https://github.com/louij2/linksys-spnmx57-openwrt)** published the QCA8386
+  switch driver and PHY patches, made for the Linksys SPNMX57
+  ([PR #25902](https://github.com/openwrt/openwrt/pull/25902)).
+- **[LycorisWave](https://github.com/LycorisWave/openwrt-mr47be-v2)** and
+  **[circassion](https://github.com/circassion/openwrt-mr47be-v2)** worked out the
+  hardware of the Mercusys MR47BE v2. LycorisWave also made the installer and the
+  driver changes for Wi-Fi firmware 1.1.
+- **[VIKINGYFY](https://github.com/VIKINGYFY/immortalwrt)** wrote the TCP fix and the
+  Direct Switch receive counters. The offload counter in LuCI is his idea.
+- **Christopher Griffin**, **George Moussalem** and **Kamil Bienkiewicz** wrote the
+  patches listed under their names above.
+- **Łukasz Szczur** ([LS3434](https://github.com/LS3434)) put the branch together and
+  tested it on the Mercusys MR47BE v2. The patches marked "This project" and the
+  porting were done with **Claude**, an AI model by Anthropic.
+
+The [main README](README.md#credits) lists everyone else. **If someone is missing
+here, please open an issue** and I will correct it.
+
+## License
+
+OpenWrt is licensed under [GPL-2.0](../COPYING). Patches keep the license of the code
+they change. The general OpenWrt README is [here](../README.md).
