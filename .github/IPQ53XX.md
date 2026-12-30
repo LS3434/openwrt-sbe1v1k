@@ -57,6 +57,7 @@ pick the right one in `make menuconfig`.
 | PPPoE on a VLAN, in hardware | Works, with the WAN at 2.5 Gbit/s |
 | Wi-Fi on all three bands | Works, 160 MHz on 5 and 6 GHz |
 | Direct Switch on 5 and 6 GHz, both directions | Works |
+| 5 GHz at 160 MHz, which includes radar channels, together with 6 GHz | Works |
 | Direct Switch on 2.4 GHz | [Not possible so far](#findings) |
 | IPv6 offload, PPPoE without a VLAN | Not tested |
 | Multi-link (MLO) networks | Not tested |
@@ -201,11 +202,9 @@ uci set system.internet_led.enabled='0'            # or turn it off
 uci commit system; service internet-led restart
 ```
 
-### Known limits
+### Known limit
 
-- 2.4 GHz downloads are slower than the link allows, with some lost packets.
-- The front LED, the names of the radios in LuCI and the fix for 5 GHz on radar
-  channels (612) are new and have not been confirmed on the router yet.
+2.4 GHz downloads are slower than the link allows, with some lost packets.
 
 ## Cudy WR11000
 
@@ -392,7 +391,7 @@ Notes for anyone working on this chip or on a similar router.
   kernel then forgot that the channel had been checked for radar. hostapd logged
   `Failed to set beacon parameters` every 6 seconds, and after 60 seconds the kernel
   stopped the network. 160 MHz on channel 36 includes radar channels. 612 leaves the
-  channels alone if the rules are the same.
+  channels alone if the rules are the same, and both networks then stay on.
 - **The interrupt of the fourth transmit ring hardly ever fires** on the 2.4 GHz
   radio: 267 times, against 4039 to 7193 for the others. LycorisWave found this, and
   three rings avoid it (935).
