@@ -361,6 +361,7 @@ In [`package/kernel/mac80211/patches`](../package/kernel/mac80211/patches):
 | ath12k 934 | The parameter `mlo_topology_v2` | This project |
 | ath12k 935 | Uses three transmit rings on the 2.4 GHz radio | LycorisWave |
 | ath12k 936 | The parameter `rx_decap_offload` | This project, after an idea of LycorisWave |
+| ath12k 937 | Gives the temperature sensor of each radio its own name, so that statistics can tell them apart | This project |
 | mac80211 612 | Keeps a 5 GHz network on a radar channel running when another network is turned on | This project |
 | [iwinfo 103, 104](../package/network/utils/iwinfo/patches) | Shows the right chip name for each radio in LuCI | This project |
 

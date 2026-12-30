@@ -1,0 +1,53 @@
+From: Łukasz Szczur <lukasz2317@gmail.com>
+Date: Wed, 30 Dec 2026 10:35:00 +0100
+Subject: [PATCH] wifi: ath12k: name the temperature sensor of each radio
+
+The radios of a tri-band router share one wiphy, and with it the parent of
+their hwmon devices. All of them are registered as "ath12k_hwmon", so that
+libsensors gives them the same name, ath12k_hwmon-isa-c000000 on the IPQ5332.
+
+collectd then writes the temperatures of all radios to one file. rrdtool
+takes the first and refuses the others with two lines in the log every 30
+seconds: "illegal attempt to update using time ...".
+
+Add the number of the radio if there is more than one: ath12k_hwmon_radio0,
+ath12k_hwmon_radio1 and so on. The name stays as it is with a single radio.
+
+Assisted-by: Claude:claude-opus-5-6
+Signed-off-by: Łukasz Szczur <lukasz2317@gmail.com>
+---
+--- a/drivers/net/wireless/ath/ath12k/thermal.c
++++ b/drivers/net/wireless/ath/ath12k/thermal.c
+@@ -229,9 +229,21 @@
+ 		goto unregister_cdev;
+ 	}
+ 
++	/*
++	 * All radios of a wiphy share the parent device. libsensors builds the
++	 * name of a chip from this name and the parent, so number the radios to
++	 * tell their sensors apart.
++	 */
++	if (ar->ah->num_radio > 1)
++		scnprintf(ar->thermal.hwmon_name, sizeof(ar->thermal.hwmon_name),
++			  "ath12k_hwmon_radio%u", ar->radio_idx);
++	else
++		strscpy(ar->thermal.hwmon_name, "ath12k_hwmon",
++			sizeof(ar->thermal.hwmon_name));
++
+ 	ar->thermal.hwmon_dev =
+ 		hwmon_device_register_with_groups(&ar->ah->hw->wiphy->dev,
+-						  "ath12k_hwmon", ar,
++						  ar->thermal.hwmon_name, ar,
+ 						  ath12k_hwmon_groups);
+ 	if (IS_ERR(ar->thermal.hwmon_dev)) {
+ 		ret = PTR_ERR(ar->thermal.hwmon_dev);
+--- a/drivers/net/wireless/ath/ath12k/thermal.h
++++ b/drivers/net/wireless/ath/ath12k/thermal.h
+@@ -28,6 +28,7 @@
+ 	/* temperature value in Celsius degree protected by data_lock. */
+ 	int temperature;
+ 	struct device *hwmon_dev;
++	char hwmon_name[24];
+ 	const struct ath12k_wmi_tt_level_config_param *tt_level_configs;
+ 	struct thermal_cooling_device *cdev;
+ 	/* Serialize thermal operations and hwmon reads */
