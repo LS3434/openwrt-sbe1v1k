@@ -1,0 +1,74 @@
+From: Łukasz Szczur <lukasz2317@gmail.com>
+Date: Wed, 30 Dec 2026 08:30:00 +0100
+Subject: [PATCH] wifi: cfg80211: keep the channels if a regdomain is set again
+
+ath12k sets the regulatory domain again for every interface that is added
+to a device with a 6 GHz radio, normally with the same rules as before.
+Processing it sets all channels up from scratch, and a DFS channel goes from
+"available" back to "usable".
+
+If an AP already runs on such a channel, every change of its beacon is then
+refused with -EINVAL, and reg_check_chans_work stops the AP after 60 seconds.
+Seen on the Mercusys MR47BE v2 with 5 GHz at 160 MHz on channel 36, when the
+6 GHz network was turned on: hostapd logged "Failed to set beacon parameters"
+every 6 seconds, and the 5 GHz network went down after 63 seconds.
+
+Compare the new rules with the current ones, and leave the channels alone if
+nothing changed. The driver and user space are notified as before.
+
+Assisted-by: Claude:claude-opus-5-6
+Signed-off-by: Łukasz Szczur <lukasz2317@gmail.com>
+---
+--- a/net/wireless/reg.c
++++ b/net/wireless/reg.c
+@@ -3151,6 +3151,16 @@
+ 	spin_unlock_bh(&reg_pending_beacons_lock);
+ }
+ 
++static bool reg_regdom_equal(const struct ieee80211_regdomain *a,
++			     const struct ieee80211_regdomain *b)
++{
++	return a && a->n_reg_rules == b->n_reg_rules &&
++	       a->dfs_region == b->dfs_region &&
++	       alpha2_equal(a->alpha2, b->alpha2) &&
++	       !memcmp(a->reg_rules, b->reg_rules,
++		       array_size(a->n_reg_rules, sizeof(a->reg_rules[0])));
++}
++
+ static void reg_process_self_managed_hint(struct wiphy *wiphy)
+ {
+ 	struct cfg80211_registered_device *rdev = wiphy_to_rdev(wiphy);
+@@ -3158,6 +3168,7 @@
+ 	const struct ieee80211_regdomain *regd;
+ 	enum nl80211_band band;
+ 	struct regulatory_request request = {};
++	bool unchanged;
+ 
+ 	ASSERT_RTNL();
+ 	lockdep_assert_wiphy(wiphy);
+@@ -3171,13 +3182,22 @@
+ 		return;
+ 
+ 	tmp = get_wiphy_regdom(wiphy);
++	unchanged = reg_regdom_equal(tmp, regd);
+ 	rcu_assign_pointer(wiphy->regd, regd);
+ 	rcu_free_regdom(tmp);
+ 
+-	for (band = 0; band < NUM_NL80211_BANDS; band++)
+-		handle_band_custom(wiphy, wiphy->bands[band], regd);
++	/*
++	 * A driver may set the same rules again, e.g. for a new interface.
++	 * Keep the channels as they are then: setting them up would discard
++	 * the result of the CAC, and an AP running on a DFS channel would be
++	 * stopped by reg_check_chans_work.
++	 */
++	if (!unchanged) {
++		for (band = 0; band < NUM_NL80211_BANDS; band++)
++			handle_band_custom(wiphy, wiphy->bands[band], regd);
+ 
+-	reg_process_ht_flags(wiphy);
++		reg_process_ht_flags(wiphy);
++	}
+ 
+ 	request.wiphy_idx = get_wiphy_idx(wiphy);
+ 	request.alpha2[0] = regd->alpha2[0];
