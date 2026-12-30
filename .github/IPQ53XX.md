@@ -149,11 +149,11 @@ Mbit/s up. The PC has a 1 Gbit/s port, the phone is a Wi-Fi 6E one:
 
 Known limits:
 
-- **2.4 GHz:** no Direct Switch, the driver only has it for the PCIe radio. The
-  download is slower than the link allows, with some lost packets.
-- **5 GHz at 160 MHz together with 6 GHz:** hostapd logged `Failed to set beacon
-  parameters` every 6 seconds. The speed was not affected. The cause is not
-  confirmed.
+- **2.4 GHz:** no Direct Switch. This radio is part of the SoC. Qualcomm's own
+  driver, as found in the stock firmware of the Xiaomi BE6500, also has Direct
+  Switch for the PCIe radio only, and its device tree has no interrupts for it on
+  the 2.4 GHz radio. Hardware NAT works, and the CPU stays above 90 % idle.
+- **2.4 GHz downloads** are slower than the link allows, with some lost packets.
 
 Installation:
 
@@ -262,6 +262,13 @@ tested there. 0619, 927 and 611 are from
   during a speed test on 5 GHz. The patches themselves have not run on a router.
   On IPQ53xx, JiaY-shi's `40-smp-affinity` script runs later and keeps the PCIe
   radio on cores 2 and 3, as he set it up, so there only 0620 has an effect.
+
+- **mac80211 612:** a 5 GHz network on a DFS channel (160 MHz on channel 36
+  includes some) went down one minute after another network was turned on. ath12k
+  sets the same country rules again for every new network, and the kernel then
+  forgot that the channel had been checked for radar. Before that, hostapd logged
+  `Failed to set beacon parameters` every 6 seconds. Seen on the Mercusys MR47BE
+  v2, the fix has not been tested yet.
 
 To test, run an upload from a phone on 5 or 6 GHz and look at `rx bytes` and
 `rx bitrate`, then open and close many web pages:
