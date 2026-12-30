@@ -15,7 +15,7 @@ interface to the MAC stays at 2500BASE-X instead of following the speed of
 the PHY, and is reported as rate matching with pause frames, which is what
 the switch does.
 
-Compile tested only.
+Tested on the Mercusys MR47BE v2, with the WAN at 1 and 2.5 Gbit/s.
 
 Assisted-by: Claude:claude-opus-5-6
 ---

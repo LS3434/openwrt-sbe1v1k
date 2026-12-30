@@ -10,7 +10,7 @@ Defer probing until the PHY has its driver. Only check a PHY which is marked
 as being behind the switch ("qcom,switch-rate-match"), so that all other
 boards probe as before.
 
-Compile tested only.
+Tested on the Mercusys MR47BE v2.
 
 Assisted-by: Claude:claude-opus-5-6
 ---

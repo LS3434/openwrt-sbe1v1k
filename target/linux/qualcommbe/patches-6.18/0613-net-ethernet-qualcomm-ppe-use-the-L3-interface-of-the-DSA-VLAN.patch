@@ -15,7 +15,8 @@ interface.
 
 Jun-Hyuk Kim did the same for the flow engine by Kamil Bienkiewicz and
 measured about 2 Gbit/s with it on the Xiaomi BE6500, which has the same
-switch. This version for JiaY-shi's flow engine is compile tested only.
+switch. This version is for JiaY-shi's flow engine.
+Tested with NAT on the Mercusys MR47BE v2.
 
 Link: https://github.com/junkim0215/openwrt/tree/be6500-hwoffload
 ---
