@@ -204,16 +204,6 @@ define Device/mercusys_mr47be-v2
 endef
 TARGET_DEVICES += mercusys_mr47be-v2
 
-# The same router with the WAN on the second link between switch and SoC, see
-# cudy_wr11000-wan-link.
-define Device/mercusys_mr47be-v2-wan-link
-	$(call Device/mercusys_mr47be-v2)
-	DEVICE_VARIANT := v2 (separate WAN link, experimental)
-	DEVICE_DTS := ipq5332-mercusys-mr47be-v2-wan-link
-	SUPPORTED_DEVICES += mercusys,mr47be-v2
-endef
-TARGET_DEVICES += mercusys_mr47be-v2-wan-link
-
 define Device/xiaomi_be6500
 	$(call Device/FitImageLzma)
 	DEVICE_VENDOR := Xiaomi
