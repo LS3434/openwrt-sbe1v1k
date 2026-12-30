@@ -1,14 +1,16 @@
 #!/bin/sh
 # SPDX-License-Identifier: GPL-2.0-only
 #
-# internet-led <LED if online> <LED if offline> [host...]
+# internet-led <green LED> <red LED> [host...]
+#
+# Green with an internet connection, orange without. Orange is both LEDs together.
 #
 # Ping the hosts in turn until one answers. Without a route to the internet
 # this fails at once, whatever the connection is: WAN, Wi-Fi client or modem.
 
 LEDS="${LEDS:-/sys/class/leds}"
-online_led="$LEDS/$1"
-offline_led="$LEDS/$2"
+green="$LEDS/$1"
+red="$LEDS/$2"
 shift 2
 [ $# -gt 0 ] || set -- 1.1.1.1 8.8.8.8 2606:4700:4700::1111
 
@@ -21,11 +23,14 @@ online() {
 	return 1
 }
 
-light() {
-	echo none > "$2/trigger"
-	echo 0 > "$2/brightness"
+on() {
 	echo none > "$1/trigger"
 	cat "$1/max_brightness" > "$1/brightness"
+}
+
+off() {
+	echo none > "$1/trigger"
+	echo 0 > "$1/brightness"
 }
 
 state=
@@ -40,8 +45,8 @@ while :; do
 	if [ "$new" != "$state" ]; then
 		state=$new
 		case "$state" in
-		online) light "$online_led" "$offline_led";;
-		offline) light "$offline_led" "$online_led";;
+		online) on "$green"; off "$red";;
+		offline) on "$green"; on "$red";;
 		esac
 	fi
 

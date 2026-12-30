@@ -190,7 +190,8 @@ first slot. If the router does not start, hold Reset while turning it on, for 10
 ### Front LED
 
 It is green with an internet connection and orange without, as in the stock
-firmware. To find out, the router pings 1.1.1.1 every 15 seconds, and 8.8.8.8 or an
+firmware. It has a red and a green LED inside, and orange is both together. While the
+router starts or installs an image, red blinks. To find out, the router pings 1.1.1.1 every 15 seconds, and 8.8.8.8 or an
 IPv6 address if there is no answer. To use other addresses or turn it off:
 
 ```sh

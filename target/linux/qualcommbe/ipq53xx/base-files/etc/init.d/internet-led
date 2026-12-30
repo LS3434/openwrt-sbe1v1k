@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: GPL-2.0-only
 #
 # Front LED of the Mercusys MR47BE v2 as in its stock firmware: green with an
-# internet connection, orange without. See /usr/sbin/internet-led.
+# internet connection, orange (red and green together) without. See /usr/sbin/internet-led.
 
 START=96
 STOP=10
@@ -13,7 +13,7 @@ start_service() {
 	[ "$(uci -q get system.internet_led.enabled)" = 0 ] && return 0
 
 	procd_open_instance
-	procd_set_param command /usr/sbin/internet-led green:status orange:status \
+	procd_set_param command /usr/sbin/internet-led green:status red:status \
 		$(uci -q get system.internet_led.host)
 	procd_set_param respawn
 	procd_close_instance
