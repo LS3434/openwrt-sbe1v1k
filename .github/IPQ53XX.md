@@ -147,6 +147,18 @@ Mbit/s up. The PC has a 1 Gbit/s port, the phone is a Wi-Fi 6E one:
 | **5 GHz, PPPoE on VLAN 35, Direct Switch** | 1.2 Gbit/s | 250 Mbit/s | 92 to 97 % |
 | 2.4 GHz, 20 MHz | 100 Mbit/s | 130 Mbit/s | |
 
+The front LED is green with an internet connection and orange without, as in the
+stock firmware. To find out, the router pings 1.1.1.1, and 8.8.8.8 or an IPv6
+address if there is no answer, every 15 seconds. To use other addresses, or to turn
+it off (the LED is then green when the router has started):
+
+```sh
+uci set system.internet_led=internet_led
+uci add_list system.internet_led.host='9.9.9.9'    # other addresses
+uci set system.internet_led.enabled='0'            # or turn it off
+uci commit system; service internet-led restart
+```
+
 Known limits:
 
 - **2.4 GHz:** no Direct Switch. This radio is part of the SoC. Qualcomm's own
