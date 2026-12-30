@@ -6,10 +6,10 @@ based on `wifi-offload`, merged with OpenWrt main of 26 December 2026 (kernel
 6.18.68). The SBE1V1K is still in it.
 
 > [!WARNING]
-> **Only the Mercusys MR47BE v2 has been started with this branch so far**, and
-> its tests are not finished. For the other routers, all patches apply
-> and the drivers and device trees compile. Make a full backup of the flash
-> first, above all of `0:ART`. Do not flash a WR11000 without a serial console.
+> **Only the Mercusys MR47BE v2 has been tested with this branch so far**, by one
+> person for two days. For the other routers, all patches apply and the drivers
+> and device trees compile. Make a full backup of the flash first, above all of
+> `0:ART`. Do not flash a WR11000 without a serial console.
 >
 > For the SBE1V1K, use the tested `wifi-offload` branch.
 
@@ -19,7 +19,7 @@ based on `wifi-offload`, merged with OpenWrt main of 26 December 2026 (kernel
 |---|---|
 | Cudy WR11000 | New on this branch, ported from r33bnet's tree, not tested here |
 | Xiaomi BE6500 (RN02) | New on this branch, ported from Jun-Hyuk Kim's tree, not tested here |
-| Mercusys MR47BE v2 | Starts. All ports, hardware NAT and all three Wi-Fi bands work, PPPoE not tested yet |
+| Mercusys MR47BE v2 | Works: all ports, hardware NAT, PPPoE on a VLAN (with the separate WAN link), all three Wi-Fi bands, Direct Switch on 5 and 6 GHz |
 | GL.iNet GL-BE6500, GL-BE9300 | From JiaY-shi's branch, not tested here |
 | Ubiquiti U7 Pro XGS | From JiaY-shi's branch, not tested here |
 
@@ -84,6 +84,10 @@ Keep 2.4 GHz at 20 MHz. He reports that 40 MHz can crash the radio firmware.
 IPQ5322, 1 GB RAM, 128 MB flash, four 2.5G ports, 2.4, 5 and 6 GHz. Only for
 **v2** (`Ver: 2.x` on the label). The v1 is an IPQ95xx router with other hardware.
 
+Pick **(separate WAN link)** in `make menuconfig` if your provider uses PPPoE or a
+VLAN. The normal image cannot offload a VLAN on the WAN, see
+[below](#separate-wan-link).
+
 The hardware details are from two community ports, which run on real routers:
 [circassion](https://github.com/circassion/openwrt-mr47be-v2) and
 [LycorisWave](https://github.com/LycorisWave/openwrt-mr47be-v2). The switch and
@@ -113,25 +117,43 @@ options ath12k mlo_topology_v2=0 rx_decap_offload=1
 options ath12k_wifi7 ppe_ds_band=0
 ```
 
-The first line uses the older format to describe the two chips to the firmware
-(ath12k 934), and lets the firmware turn received frames into Ethernet frames,
-which it can be asked to do but does not advertise (ath12k 936, not tested yet).
-Direct Switch leaves uploads to the CPU without that. The second line keeps Direct
-Switch off after a start, as it was written for firmware 1.6. Turn it on with
-`echo 5,6 > /sys/module/ath12k_wifi7/parameters/ppe_ds_band`. The driver changes for firmware 1.1 (ath12k 930 to 933 and 935) and
-the message with the reason for a failed start (2003) are from LycorisWave. Set the
-country before turning the radios on, the firmware keeps 5 and 6 GHz off without it.
+- `mlo_topology_v2=0` describes the two chips to the firmware in the older format
+  (ath12k 934).
+- `rx_decap_offload=1` lets the firmware turn received frames into Ethernet frames
+  (ath12k 936). Firmware 1.1 can do that, but does not advertise it. Without it,
+  Direct Switch leaves all uploads to the CPU.
+- `ppe_ds_band=0` keeps Direct Switch off after a start. With `5,6` it is on for 5
+  and 6 GHz. To turn it on without a restart:
 
-Measured on 29 December 2026, over DHCP on a 1 Gbit/s line:
+```sh
+echo 5,6 > /sys/module/ath12k_wifi7/parameters/ppe_ds_band; wifi down; sleep 3; wifi up
+```
+
+The driver changes for firmware 1.1 (ath12k 930 to 933 and 935) and the message
+with the reason for a failed start (2003) are from LycorisWave. Set the country
+before turning the radios on, the firmware keeps 5 and 6 GHz off without it.
+
+Measured on 29 and 30 December 2026 on a line with about 1 Gbit/s down and 300
+Mbit/s up. The PC has a 1 Gbit/s port, the phone is a Wi-Fi 6E one:
 
 | Test | Down | Up | CPU idle |
 |---|---|---|---|
-| Wired, hardware offload | 927 Mbit/s | 304 Mbit/s | 97 % |
-| 5 GHz, 160 MHz, hardware offload | 925 Mbit/s | | 60 % |
-| 6 GHz, 160 MHz, hardware offload | 922 Mbit/s | | 61 % |
-| 5 GHz, 160 MHz, Direct Switch | 1.0 Gbit/s | 280 Mbit/s | 92 % down, 87 % up |
+| Wired, DHCP, normal image | 927 Mbit/s | 304 Mbit/s | 97 % |
+| Wired, DHCP, separate WAN link | 931 Mbit/s | 304 Mbit/s | 97 to 100 % |
+| **Wired, PPPoE on VLAN 35, separate WAN link** | 940 Mbit/s | 304 Mbit/s | 97 to 100 % |
+| 5 GHz, 160 MHz, DHCP, without Direct Switch | 925 Mbit/s | | 60 % |
+| 6 GHz, 160 MHz, DHCP, without Direct Switch | 922 Mbit/s | | 61 % |
+| 6 GHz, 80 MHz, DHCP, Direct Switch | 890 Mbit/s | 280 Mbit/s | |
+| **5 GHz, PPPoE on VLAN 35, Direct Switch** | 1.2 Gbit/s | 250 Mbit/s | 92 to 97 % |
+| 2.4 GHz, 20 MHz | 100 Mbit/s | 130 Mbit/s | |
 
-The upload in the last line still went through the CPU (without ath12k 936).
+Known limits:
+
+- **2.4 GHz:** no Direct Switch, the driver only has it for the PCIe radio. The
+  download is slower than the link allows, with some lost packets.
+- **5 GHz at 160 MHz together with 6 GHz:** hostapd logged `Failed to set beacon
+  parameters` every 6 seconds. The speed was not affected. The cause is not
+  confirmed.
 
 Installation:
 
@@ -151,9 +173,9 @@ LEDs of LAN1 and LAN3 are the other way around than in both ports.
 
 ## Hardware offload on routers with the QCA8386
 
-The code for wired NAT and PPPoE is in. **NAT works on the Mercusys MR47BE v2**,
-PPPoE has not been tested yet. On all three routers LAN and WAN are ports of the same switch, and share one 2.5 Gbit/s link
-to the SoC. That needed:
+The code for wired NAT and PPPoE is in, and tested on the Mercusys MR47BE v2 only.
+On all three routers LAN and WAN are ports of the same switch, and share one 2.5
+Gbit/s link to the SoC in the normal image. That needed:
 
 - **VLAN tags from the switch** (`tag_8021q`), set in the device trees.
 - **0613:** LAN and WAN each get their own interface and MAC address in the PPE.
@@ -165,25 +187,26 @@ to the SoC. That needed:
   SoC. 0612 only acts on IPQ53xx.
 
 Jun-Hyuk Kim measured about 2 Gbit/s at 1 % CPU on the Xiaomi BE6500. He
-uses a different PPE flow engine, so his result does not prove that this branch
-works.
+uses a different PPE flow engine, so his result does not apply to this branch.
 
-| Traffic | Expected |
-|---|---|
-| WAN with DHCP or a static address, IPv4 and IPv6 | Hardware offload, to be tested |
-| WAN with PPPoE, no VLAN | Hardware offload, to be tested |
-| WAN on a VLAN (`wan.35`), with or without PPPoE | CPU: the frames have two tags, the switch's and the VLAN's |
-| Bridge with VLAN filtering | Not supported by the switch driver |
+| Traffic | Normal image | Separate WAN link |
+|---|---|---|
+| WAN with DHCP or a static address, IPv4 | Hardware offload | Hardware offload |
+| The same with IPv6 | Expected, not tested | Expected, not tested |
+| WAN with PPPoE, no VLAN | Expected, not tested | Expected, not tested |
+| WAN on a VLAN (`wan.35`) with PPPoE | CPU: the frames have two tags, the switch's and the VLAN's | Hardware offload |
+| Bridge with VLAN filtering | Not supported by the switch driver | Not supported by the switch driver |
 
 The GL.iNet GL-BE6500 and GL-BE9300 have a WAN port of their own on the SoC, as
 the SBE1V1K does. PPPoE on a VLAN takes the same path there as on the SBE1V1K.
 
-### Separate WAN link (experimental)
+### Separate WAN link
 
 All three routers with this switch have a second 2.5 Gbit/s link from the switch
 to the SoC, and their stock firmware uses it. To use it here, pick **Cudy WR11000**,
 **Xiaomi BE6500** or **Mercusys MR47BE v2** with **(separate WAN link,
-experimental)** in `make menuconfig`. **It has never run either.**
+experimental)** in `make menuconfig`. **It works on the Mercusys MR47BE v2**, with
+the WAN at 1 and 2.5 Gbit/s. It has not run on the other two.
 
 The switch then passes the WAN jack through to PPE port 2 without a tag of its
 own, and `wan` is a port of the PPE, as on the SBE1V1K:
@@ -212,12 +235,12 @@ On the Xiaomi BE6500 the second link was found in the stock firmware 1.0.42. Its
 device tree sets switch ports 0 and 5 to 2.5 Gbit/s, and it sends two sockets over
 each link. It does not give one link to the WAN, as is done here.
 
-Next steps:
+Order of the tests on a router that has not run this branch yet:
 
-1. Boot it and check Ethernet, Wi-Fi and installing, with offload off.
-2. Try hardware NAT with DHCP, then PPPoE without a VLAN.
-   `/sys/kernel/debug/qca8386/ports` shows the state of the switch.
-3. Try the image with the separate WAN link.
+1. Boot the normal image and check Ethernet, Wi-Fi and installing, with offload off.
+2. Try hardware NAT with DHCP. `/sys/kernel/debug/qca8386/ports` shows the state of
+   the switch.
+3. Try the image with the separate WAN link, first with DHCP, then with PPPoE.
 4. Then Direct Switch.
 
 ## Changes for all routers

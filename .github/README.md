@@ -2,9 +2,9 @@
 
 > [!IMPORTANT]
 > This is the `ipq53xx` branch, where support for the Cudy WR11000, the Xiaomi
-> BE6500, the Mercusys MR47BE v2 and other IPQ53xx routers is being prepared. It has not run on any
-> router yet. See [IPQ53XX.md](IPQ53XX.md). For the SBE1V1K, use the
-> `wifi-offload` branch.
+> BE6500, the Mercusys MR47BE v2 and other IPQ53xx routers is being prepared. It
+> works on the Mercusys MR47BE v2 and has not been tested on the others. See
+> [IPQ53XX.md](IPQ53XX.md). For the SBE1V1K, use the `wifi-offload` branch.
 
 OpenWrt with hardware offload working on the SBE1V1K: NAT, PPPoE, VLAN and
 Wi-Fi traffic is handled by the packet engine (PPE) of the Qualcomm IPQ9570
