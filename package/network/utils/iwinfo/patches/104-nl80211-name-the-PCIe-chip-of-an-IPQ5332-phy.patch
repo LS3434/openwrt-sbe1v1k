@@ -1,0 +1,116 @@
+From: Łukasz Szczur <lukasz2317@gmail.com>
+Date: Wed, 30 Dec 2026 09:00:00 +0100
+Subject: [PATCH] nl80211: name the PCIe chip of an IPQ5332 phy
+
+On routers with the IPQ5332 all radios are in one phy, and its device is the
+2.4 GHz radio of the SoC. LuCI showed "IPQ5332" for the 5 and 6 GHz radios as
+well, which are on a chip on PCIe.
+
+Look up that chip for the other bands. The device tree can name it, as some
+chips have the same PCI ID.
+
+Assisted-by: Claude:claude-opus-5-6
+Signed-off-by: Łukasz Szczur <lukasz2317@gmail.com>
+---
+--- a/devices.txt
++++ b/devices.txt
+@@ -280,6 +280,7 @@
+ "qcom,ipq6018-wifi"     0      0  "Qualcomm Atheros" "IPQ6018"
+ "qcom,ipq8074-wifi"     0      0  "Qualcomm Atheros" "IPQ8074"
+ "qcom,ipq9574-wifi"     0      0  "Qualcomm Atheros" "IPQ9574"
++"qcom,qcn6274-wifi"     0      0  "Qualcomm Atheros" "QCN6274"
+ "qcom,qcn6122-wifi"     0      0  "Qualcomm Atheros" "QCN6102/QCN6122"
+ "mediatek,mt7622-wmac"  0      0  "MediaTek" "MT7622"
+ "mediatek,mt7628-wmac"  0      0  "MediaTek" "MT7628"
+--- a/iwinfo_nl80211.c
++++ b/iwinfo_nl80211.c
+@@ -3806,6 +3806,80 @@ static int nl80211_hardware_id_from_fdt(struct iwinfo_hardware_id *id, const cha
+ }
+ 
+ 
++static bool nl80211_is_2ghz_only(const char *ifname)
++{
++	struct uci_section *s;
++	const char *band;
++	bool ret = true;
++	int freq;
++
++	/* A radio section, which may not have an interface yet */
++	s = iwinfo_uci_get_radio(ifname, "mac80211");
++	if (s)
++	{
++		band = uci_lookup_option_string(uci_ctx, s, "band");
++		ret = !band || !strcmp(band, "2g");
++	}
++	else if (!nl80211_get_frequency(ifname, &freq))
++	{
++		ret = freq < 5000;
++	}
++
++	iwinfo_uci_free();
++	return ret;
++}
++
++/* ath12k puts the radios of several chips into one phy, and its device is the
++ * chip of the first radio. On the IPQ5332 that is the 2.4 GHz radio of the SoC.
++ * Look up the PCIe chip for the other bands.
++ */
++static void nl80211_hardware_id_of_pci_radio(struct iwinfo_hardware_id *id, const char *ifname)
++{
++	struct iwinfo_hardware_id pci = {};
++	char num[8], path[PATH_MAX];
++	glob_t gl;
++	int i;
++
++	struct { const char *path; uint16_t *dest; } lookup[] = {
++		{ "vendor", &pci.vendor_id },
++		{ "device", &pci.device_id },
++		{ "subsystem_vendor", &pci.subsystem_vendor_id },
++		{ "subsystem_device", &pci.subsystem_device_id }
++	};
++
++	if (strcmp(id->compatible, "qcom,ipq5332-wifi") || nl80211_is_2ghz_only(ifname))
++		return;
++
++	if (glob("/sys/bus/pci/drivers/ath12k_wifi7_pci/*:*", 0, NULL, &gl))
++		return;
++
++	/* The device tree can name the exact chip */
++	snprintf(path, sizeof(path), "%s/of_node/compatible", gl.gl_pathv[0]);
++
++	if (nl80211_readstr(path, pci.compatible, sizeof(pci.compatible)) > 0 &&
++	    iwinfo_hardware(&pci))
++	{
++		*id = pci;
++		goto out;
++	}
++
++	memset(&pci, 0, sizeof(pci));
++
++	for (i = 0; i < ARRAY_SIZE(lookup); i++)
++	{
++		snprintf(path, sizeof(path), "%s/%s", gl.gl_pathv[0], lookup[i].path);
++
++		if (nl80211_readstr(path, num, sizeof(num)) > 0)
++			*lookup[i].dest = strtoul(num, NULL, 16);
++	}
++
++	if (iwinfo_hardware(&pci))
++		*id = pci;
++
++out:
++	globfree(&gl);
++}
++
+ static int nl80211_get_hardware_id(const char *ifname, char *buf)
+ {
+ 	struct iwinfo_hardware_id *id = (struct iwinfo_hardware_id *)buf;
+@@ -3844,6 +3918,8 @@ static int nl80211_get_hardware_id(const char *ifname, char *buf)
+ 			/* ... then board config */
+ 			return iwinfo_hardware_id_from_mtd(id);
+ 
++	nl80211_hardware_id_of_pci_radio(id, ifname);
++
+ 	return 0;
+ }
+ 

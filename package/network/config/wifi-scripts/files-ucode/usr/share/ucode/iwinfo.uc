@@ -2,7 +2,7 @@
 
 import * as nl80211 from 'nl80211';
 import * as libubus from 'ubus';
-import { readfile } from "fs";
+import { glob, readfile } from "fs";
 import { json_file_read, board_wlan } from 'wifi.utils';
 
 let wifi_devices = json_file_read('/usr/share/wifi_devices.json');
@@ -98,6 +98,36 @@ function hardware_entry_find(id) {
 	return null;
 }
 
+/* ath12k puts the radios of several chips into one phy, and its device is the
+ * chip of the first radio. On the IPQ5332 that is the 2.4 GHz radio of the SoC.
+ * Look up the PCIe chip for the other bands.
+ */
+function set_pci_radio_id(iface, hw) {
+	if (hw.compatible != 'qcom,ipq5332-wifi' || !(iface.wiphy_freq >= 5000))
+		return;
+
+	let path = glob('/sys/bus/pci/drivers/ath12k_wifi7_pci/*:*')?.[0];
+	if (!path)
+		return;
+
+	/* The device tree can name the exact chip */
+	let compatible = split(readfile(`${path}/of_node/compatible`) ?? '', '\0')[0];
+	let name = wifi_devices?.compatible?.[compatible];
+	if (name) {
+		hw.id = `${name[0]} ${name[1]}`;
+		hw.compatible = compatible;
+		return;
+	}
+
+	let id = hardware_id_read(`${path}/`);
+	let entry = hardware_entry_find(id);
+	if (entry) {
+		hw.type = sprintf('0x%04x:0x%04x 0x%04x:0x%04x', id[0], id[1], id[2], id[3]);
+		hw.id = `${entry[6]} ${entry[7]}`;
+		delete hw.compatible;
+	}
+}
+
 function get_hardware_id(iface) {
 	let hw = {
 		type: 'nl80211',
@@ -121,6 +151,8 @@ function get_hardware_id(iface) {
 		hw.compatible = compatible;
 		hw.type = 'embedded';
 	}
+
+	set_pci_radio_id(iface, hw);
 
 	return hw;
 }

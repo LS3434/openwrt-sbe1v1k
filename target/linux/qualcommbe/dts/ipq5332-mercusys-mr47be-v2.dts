@@ -665,7 +665,7 @@
 	pcie@0 {
 		/* QCN6274, one chip for 5 and 6 GHz. Board ID 0x1015. */
 		wifi1: wifi@0,0 {
-			compatible = "pci17cb,1109";
+			compatible = "qcom,qcn6274-wifi", "pci17cb,1109";
 			reg = <0x00010000 0 0 0 0>;
 			memory-region = <&qcn9274_host_ddr>, <&mlo_mem>;
 			memory-region-names = "host-ddr-mem", "mlo-global-mem";
