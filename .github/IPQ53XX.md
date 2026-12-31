@@ -107,8 +107,9 @@ head /sys/kernel/debug/ppe/flows
 `luci-app-ppe-status` shows the use of the table on the LuCI overview page. It is
 not selected by default: `make menuconfig` → LuCI → Applications.
 
-The ports on that page count all traffic, also what the hardware forwards. `br-lan`
-and `pppoe-wan` count only what the CPU sees.
+The LAN and WAN ports count all traffic, also what the hardware forwards, and so do
+the Wi-Fi networks with Direct Switch. `br-lan` and `pppoe-wan` count only what the
+CPU sees.
 
 ## Direct Switch
 
@@ -357,6 +358,7 @@ In [`target/linux/qualcommbe/patches-6.18`](../target/linux/qualcommbe/patches-6
 | 0616, 0617 | The separate WAN link | This project |
 | 0619 | Hands the packets that open and close a TCP connection to the CPU, so that closed connections leave the offload table | VIKINGYFY |
 | 0620 | Spreads the Direct Switch interrupts over the CPU cores | This project |
+| 0621, mac80211 613 | Count Direct Switch traffic for the Wi-Fi networks (`phy0.1-ap0`), so that LuCI shows it | This project |
 | 2000-22, crypto 0550 to 0559 | The crypto engine, for IPsec. The module `kmod-crypto-hw-safexcel` is not selected by default | JiaY-shi |
 | 2001-02 | Fixes a kernel crash in the VLAN tagger with flow offload | Jun-Hyuk Kim |
 | 2002, 2003 | Loads the older 2.4 GHz firmware of the MR47BE v2, and reports why a processor does not start | LycorisWave |

@@ -1,0 +1,27 @@
+From: Łukasz Szczur <lukasz2317@gmail.com>
+Date: Thu, 31 Dec 2026 11:40:00 +0100
+Subject: [PATCH] wifi: mac80211: count hardware-forwarded frames for the net
+ device
+
+ieee80211_sta_rx_offload() counts the frames of a station which the hardware
+forwards without the host. Count them for the net device of the station too,
+as the normal receive path does. Otherwise the statistics of an access point
+with Direct Switch show almost no traffic from its stations.
+
+The PPE driver does not count these frames any more when they reach the CPU.
+
+Assisted-by: Claude:claude-opus-5-6
+Signed-off-by: Łukasz Szczur <lukasz2317@gmail.com>
+---
+--- a/net/mac80211/rx.c
++++ b/net/mac80211/rx.c
+@@ -5191,6 +5191,9 @@
+ 	u64_stats_update_begin(&stats->syncp);
+ 	u64_stats_inc(&stats->msdu[tid]);
+ 	u64_stats_update_end(&stats->syncp);
++
++	if (sta->sdata->dev)
++		dev_sw_netstats_rx_add(sta->sdata->dev, len);
+ }
+ EXPORT_SYMBOL(ieee80211_sta_rx_offload);
+ 

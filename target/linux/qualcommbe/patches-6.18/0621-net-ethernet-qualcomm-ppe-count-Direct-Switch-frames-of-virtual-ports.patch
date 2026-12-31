@@ -1,0 +1,233 @@
+From: Łukasz Szczur <lukasz2317@gmail.com>
+Date: Thu, 31 Dec 2026 11:40:00 +0100
+Subject: [PATCH] net: ethernet: qualcomm: ppe: count the Direct Switch frames
+ of virtual ports
+
+Frames which the PPE hands to a Wi-Fi chip through Direct Switch never reach
+the CPU. The net device of the access point counts only the few which it
+sends itself, so statistics show far too little traffic.
+
+The PPE has a transmit counter for each virtual port, but it is off after
+reset. Turn it on while a port uses Direct Switch, read it once a second, and
+add what is new to the statistics of the net device. The bits come from the
+Qualcomm SSDK (EG_VP_TBL, MRU_MTU_CTRL_TBL, VP_TX_COUNTER_TBL).
+
+Do not count received Direct Switch frames here any more when they reach the
+CPU. The Wi-Fi driver sees all of them, also those which the PPE forwards, and
+counts them for the net device now.
+
+Assisted-by: Claude:claude-opus-5-6
+Signed-off-by: Łukasz Szczur <lukasz2317@gmail.com>
+---
+--- a/drivers/net/ethernet/qualcomm/ppe/ppe_regs.h
++++ b/drivers/net/ethernet/qualcomm/ppe/ppe_regs.h
+@@ -63,6 +63,7 @@
+ #define PPE_VPORT_TX_COUNTER_TBL_ADDR		0x47000
+ #define PPE_VPORT_TX_COUNTER_TBL_ENTRIES	256
+ #define PPE_VPORT_TX_COUNTER_TBL_INC		0x10
++#define PPE_VPORT_TX_COUNTER_W2_BYTES_HIGH	GENMASK(7, 0)
+ 
+ /* Queue counters. */
+ #define PPE_QUEUE_TX_COUNTER_TBL_ADDR		0x4a000
+@@ -867,6 +868,9 @@
+ #define PPE_TUNNEL_EG_VP_W0_CTAG_MODE		GENMASK(28, 27)
+ #define PPE_TUNNEL_EG_VP_W0_STAG_MODE		GENMASK(30, 29)
+ #define PPE_TUNNEL_EG_VP_W0_VSI_TAG_MODE_EN	BIT(31)
++/* Count the frames of the port, with the full length of a frame. */
++#define PPE_TUNNEL_EG_VP_W1_TX_COUNTING_EN	BIT(2)
++#define PPE_TUNNEL_EG_VP_W1_CNT_MODE_FULL	BIT(19)
+ #define PPE_TUNNEL_EG_VP_W1_VALID		BIT(11)
+ #define PPE_TUNNEL_EG_VP_W1_ID			GENMASK(18, 12)
+ 
+--- a/drivers/net/ethernet/qualcomm/ppe/ppe_vp.c
++++ b/drivers/net/ethernet/qualcomm/ppe/ppe_vp.c
+@@ -44,6 +44,7 @@
+ #include <linux/skbuff.h>
+ #include <linux/tcp.h>
+ #include <linux/u64_stats_sync.h>
++#include <linux/workqueue.h>
+ 
+ #include <net/ip.h>
+ 
+@@ -63,6 +64,8 @@
+ struct ppe_vp_slot {
+ 	struct net_device __rcu *dev;
+ 	struct net_device *ds_dev;	/* Identity only, never dereferenced. */
++	u64 tx_bytes;		/* counters of the port at the last read */
++	u32 tx_packets;
+ 	struct rhashtable flows;
+ 	atomic_t nflows;
+ 	struct nf_hook_ops nf_ops;
+@@ -102,6 +105,7 @@
+ 	struct list_head peers;
+ 	struct notifier_block notifier;
+ 	bool inject_disabled;
++	struct delayed_work tx_stats_work;
+ 	struct ppe_vp_rx_pcpu __percpu *rx;
+ 	struct ppe_vp_slot slots[PPE_VP_SLOTS];
+ };
+@@ -148,6 +152,95 @@
+  * of a virtual port. The field set mirrors the vendor driver's
+  * ppe_drv_port_alloc() for a wireless virtual port.
+  */
++/* Frames which the PPE hands to a Wi-Fi chip through Direct Switch never reach
++ * the CPU, so the net device does not count them. The port counters are off
++ * after reset. Turn on the one for transmitted frames.
++ */
++static int ppe_vp_tx_count_enable(struct ppe_device *ppe_dev, int vp)
++{
++	u32 val[3];
++	u32 reg;
++	int ret;
++
++	reg = PPE_MRU_MTU_CTRL_TBL_ADDR + PPE_MRU_MTU_CTRL_TBL_INC * vp;
++	ret = regmap_bulk_read(ppe_dev->regmap, reg, val, ARRAY_SIZE(val));
++	if (ret)
++		return ret;
++	PPE_MRU_MTU_CTRL_SET_TX_CNT_EN(val, true);
++	ret = regmap_bulk_write(ppe_dev->regmap, reg, val, ARRAY_SIZE(val));
++	if (ret)
++		return ret;
++
++	reg = PPE_TUNNEL_EG_VP_ADDR + PPE_TUNNEL_EG_VP_INC * vp;
++	ret = regmap_bulk_read(ppe_dev->regmap, reg, val, PPE_TUNNEL_EG_VP_WORDS);
++	if (ret)
++		return ret;
++	val[1] |= PPE_TUNNEL_EG_VP_W1_TX_COUNTING_EN |
++		  PPE_TUNNEL_EG_VP_W1_CNT_MODE_FULL;
++
++	return regmap_bulk_write(ppe_dev->regmap, reg, val, PPE_TUNNEL_EG_VP_WORDS);
++}
++
++/* Read the counter of a port, and add what is new to the statistics of its net
++ * device. The byte counter has 40 bits in two words, so read the high one again
++ * to notice a carry in between. Called with the lock held.
++ */
++static void ppe_vp_tx_stats_update(struct ppe_vp *vp, int i, bool count)
++{
++	u32 reg = PPE_VPORT_TX_COUNTER_TBL_ADDR +
++		  PPE_VPORT_TX_COUNTER_TBL_INC * (PPE_VP_PORT_BASE + i);
++	struct ppe_vp_slot *slot = &vp->slots[i];
++	struct pcpu_sw_netstats *tstats;
++	struct net_device *dev;
++	u32 val[3], high;
++	int retry = 3;
++	u64 bytes;
++
++	do {
++		if (regmap_bulk_read(vp->ppe_dev->regmap, reg, val, ARRAY_SIZE(val)) ||
++		    regmap_read(vp->ppe_dev->regmap, reg + 8, &high))
++			return;
++	} while (high != val[2] && --retry);
++	if (!retry)
++		return;
++	bytes = (u64)FIELD_GET(PPE_VPORT_TX_COUNTER_W2_BYTES_HIGH, high) << 32 | val[1];
++
++	dev = rcu_dereference_protected(slot->dev, lockdep_is_held(&vp->lock));
++	if (count && dev && dev->pcpu_stat_type == NETDEV_PCPU_STAT_TSTATS &&
++	    dev->tstats) {
++		local_bh_disable();
++		tstats = this_cpu_ptr(dev->tstats);
++		u64_stats_update_begin(&tstats->syncp);
++		u64_stats_add(&tstats->tx_packets, (u32)(val[0] - slot->tx_packets));
++		u64_stats_add(&tstats->tx_bytes,
++			      (bytes - slot->tx_bytes) & GENMASK_ULL(39, 0));
++		u64_stats_update_end(&tstats->syncp);
++		local_bh_enable();
++	}
++	slot->tx_packets = val[0];
++	slot->tx_bytes = bytes;
++}
++
++static void ppe_vp_tx_stats_work(struct work_struct *work)
++{
++	struct ppe_vp *vp = container_of(to_delayed_work(work), struct ppe_vp,
++					 tx_stats_work);
++	bool direct = false;
++	int i;
++
++	mutex_lock(&vp->lock);
++	for (i = 0; i < PPE_VP_SLOTS; i++) {
++		if (!vp->slots[i].ds_dev)
++			continue;
++		ppe_vp_tx_stats_update(vp, i, true);
++		direct = true;
++	}
++	mutex_unlock(&vp->lock);
++
++	if (direct)
++		schedule_delayed_work(&vp->tx_stats_work, HZ);
++}
++
+ static int ppe_vp_hw_set(struct ppe_device *ppe_dev, int vp, bool active)
+ {
+ 	struct ppe_queue_ucast_dest queue_dst = {};
+@@ -409,6 +502,8 @@
+ 	struct net_device *dev = rcu_access_pointer(vp->slots[i].dev);
+ 	int ret;
+ 
++	if (vp->slots[i].ds_dev)
++		ppe_vp_tx_stats_update(vp, i, true);
+ 	WRITE_ONCE(vp->slots[i].ds_dev, NULL);
+ 	ppe_vp_hook_unregister(&vp->slots[i], dev);
+ 	ret = ppe_vp_hw_set(ppe_dev, PPE_VP_PORT_BASE + i, false);
+@@ -787,9 +882,19 @@
+ 		profile = EDMA_CPU_PORT_PROFILE_ID;
+ 	}
+ 	ret = ppe_queue_ucast_base_set(ppe_dev, dest, queue, profile);
+-	if (!ret)
++	if (!ret) {
++		if (direct && !vp->slots[i].ds_dev) {
++			if (ppe_vp_tx_count_enable(ppe_dev, port))
++				dev_warn(ppe_dev->dev,
++					 "VP %d does not count what it transmits\n", port);
++			ppe_vp_tx_stats_update(vp, i, false);
++			schedule_delayed_work(&vp->tx_stats_work, HZ);
++		} else if (!direct && vp->slots[i].ds_dev) {
++			ppe_vp_tx_stats_update(vp, i, true);
++		}
+ 		WRITE_ONCE(vp->slots[i].ds_dev,
+ 			   direct ? rcu_access_pointer(vp->slots[i].dev) : NULL);
++	}
+ unlock:
+ 	mutex_unlock(&vp->lock);
+ 	return ret;
+@@ -888,17 +993,12 @@
+ 	 */
+ 	ppe_vp_miss_disable(ppe_dev, vp);
+ 	skb->protocol = eth_type_trans(skb, dev);
+-	if (netif_receive_skb(skb) == NET_RX_SUCCESS) {
++	/* The net device does not count the frame here: mac80211 does it for
++	 * a software injection, and the Wi-Fi driver for all Direct Switch
++	 * frames, whether the PPE forwards them or not.
++	 */
++	if (netif_receive_skb(skb) == NET_RX_SUCCESS)
+ 		ppe_vp_rx_record(vpt, i, service_code, len);
+-		/* WBE Direct Switch bypasses the mac80211 RX counters.
+-		 * A software VP injection has already been counted there
+-		 * and carries service code zero. Never infer an RX peer.
+-		 */
+-		if (service_code == PPE_DS_SERVICE_CODE &&
+-		    READ_ONCE(vpt->slots[i].ds_dev) == dev &&
+-		    dev->pcpu_stat_type == NETDEV_PCPU_STAT_TSTATS && dev->tstats)
+-			dev_sw_netstats_rx_add(dev, len);
+-	}
+ 	rcu_read_unlock();
+ 
+ 	return true;
+@@ -1055,6 +1155,7 @@
+ 	vp->ppe_dev = ppe_dev;
+ 	mutex_init(&vp->lock);
+ 	INIT_LIST_HEAD(&vp->peers);
++	INIT_DELAYED_WORK(&vp->tx_stats_work, ppe_vp_tx_stats_work);
+ 	vp->notifier.notifier_call = ppe_vp_netdev_event;
+ 	for (i = 0; i < PPE_VP_SLOTS; i++) {
+ 		vp->slots[i].parent = -1;
+@@ -1128,6 +1229,7 @@
+ 		kfree(peer);
+ 	}
+ 	mutex_unlock(&vp->lock);
++	cancel_delayed_work_sync(&vp->tx_stats_work);
+ 
+ 	synchronize_rcu();
+ 	for (i = 0; i < PPE_VP_SLOTS; i++)
